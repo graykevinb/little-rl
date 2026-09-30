@@ -6,6 +6,7 @@ operations. No Metal ray tracing API or acceleration-structure resources are use
 """
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from tinygrad import Device, Tensor, UOp, dtypes
@@ -128,15 +129,17 @@ kernel void bvh_closest_hit(device float *hits [[buffer(0)]], device int *hit_id
  device const float *origin_data [[buffer(2)]], device const float *directions [[buffer(3)]],
  device const float *geometry [[buffer(4)]], device const float *bounds [[buffer(5)]],
  device const int *nodes [[buffer(6)]], device const int *triangle_ids [[buffer(7)]],
+ device const int *scene_nodes [[buffer(8)]],
  uint ray_index [[thread_position_in_grid]]) {
     if (ray_index>=RAY_COUNT) return;
-    float3 origin=load3(origin_data), direction=load3(directions+ray_index*3);
+    uint scene=ray_index/RAYS_PER_SCENE;
+    float3 origin=load3(origin_data+scene*3), direction=load3(directions+ray_index*3);
     float3 inverse=float3(direction.x==0.0f ? 0.0f : 1.0f/direction.x,
                           direction.y==0.0f ? 0.0f : 1.0f/direction.y,
                           direction.z==0.0f ? 0.0f : 1.0f/direction.z);
     float nearest=1000000.0f, hit_u=0.0f, hit_v=0.0f;
-    int hit_id=-1, node=0;
-    while (node<NODE_COUNT) {
+    int hit_id=-1, node=scene_nodes[scene*2], node_end=scene_nodes[scene*2+1];
+    while (node<node_end) {
         int escape=nodes[node*3], first=nodes[node*3+1], count=nodes[node*3+2];
         if (!box_hit(bounds+node*6,origin,direction,inverse,nearest)) { node=escape; continue; }
         if (count==0) { ++node; continue; }
@@ -171,33 +174,47 @@ kernel void bvh_closest_hit(device float *hits [[buffer(0)]], device int *hit_id
 
 
 class MetalBVH:
-    """Closest-hit query: distance, original triangle ID (-1 on miss), u, v.
+    """Closest-hit queries: distance, triangle ID (-1 on miss), u, v.
 
-    Origin is shared float32 (3,), directions are contiguous float32 (rays, 3).
-    Outputs stay on-device and are not differentiable. Geometry is static.
+    Each mesh has an independent tree. Batch IDs index triangles concatenated in
+    scene order; scalar queries retain original scene IDs. Outputs stay on-device
+    and are not differentiable. Geometry is static.
     """
 
-    def __init__(self, mesh: TriangleMesh, device: str):
+    def __init__(self, mesh: TriangleMesh | Sequence[TriangleMesh], device: str):
         self.device = Device.canonicalize(device)
         if self.device.split(":")[0] != "METAL":
             raise ValueError("MetalBVH requires the METAL backend")
-        packed = build_bvh(mesh)
-        self.node_count = len(packed.nodes)
-        # Empty scenes still get valid input buffers; node_count=0 skips traversal.
-        self.geometry = Tensor(packed.geometry or ((0.0,)*10,), device=self.device, dtype=dtypes.float32).realize()
-        self.bounds = Tensor(packed.bounds or ((0.0,)*6,), device=self.device, dtype=dtypes.float32).realize()
-        self.nodes = Tensor(packed.nodes or ((0,0,0),), device=self.device, dtype=dtypes.int32).realize()
-        self.triangle_ids = Tensor(packed.triangle_ids or (-1,), device=self.device, dtype=dtypes.int32).realize()
+        self.scenes = (mesh,) if isinstance(mesh, TriangleMesh) else tuple(mesh)
+        if not self.scenes:
+            raise ValueError("MetalBVH requires at least one scene")
+        self.batch_size = len(self.scenes)
+        geometry, bounds, nodes, triangle_ids, scene_nodes = [], [], [], [], []
+        for scene in self.scenes:
+            packed = build_bvh(scene)
+            node_start, leaf_start, triangle_start = len(nodes), len(triangle_ids), len(geometry)
+            geometry.extend(packed.geometry)
+            bounds.extend(packed.bounds)
+            nodes.extend((escape+node_start, first+leaf_start, count) for escape, first, count in packed.nodes)
+            triangle_ids.extend(index+triangle_start for index in packed.triangle_ids)
+            scene_nodes.append((node_start, len(nodes)))
+        self.node_count = len(nodes)
+        # All-empty batches still get valid buffers; equal start/end skips traversal.
+        self.geometry = Tensor(tuple(geometry) or ((0.0,)*10,), device=self.device, dtype=dtypes.float32).realize()
+        self.bounds = Tensor(tuple(bounds) or ((0.0,)*6,), device=self.device, dtype=dtypes.float32).realize()
+        self.nodes = Tensor(tuple(nodes) or ((0,0,0),), device=self.device, dtype=dtypes.int32).realize()
+        self.triangle_ids = Tensor(tuple(triangle_ids) or (-1,), device=self.device, dtype=dtypes.int32).realize()
+        self.scene_nodes = Tensor(tuple(scene_nodes), device=self.device, dtype=dtypes.int32).realize()
         self._programs = {}
 
     def _program(self, ray_count: int):
         if ray_count in self._programs:
             return self._programs[ray_count]
         renderer = Device[self.device].renderer
-        source = f"#define RAY_COUNT {ray_count}\n#define NODE_COUNT {self.node_count}\n" + _SOURCE
+        source = f"#define RAY_COUNT {ray_count}\n#define RAYS_PER_SCENE {ray_count//self.batch_size}\n" + _SOURCE
         binary = renderer.compiler.compile_cached(source)
         info = ProgramInfo(name="bvh_closest_hit", global_size=((ray_count+63)//64,1,1), local_size=(64,1,1),
-                           globals=tuple(range(8)), outs=(0,1), ins=tuple(range(2,8)), target=renderer.target)
+                           globals=tuple(range(9)), outs=(0,1), ins=tuple(range(2,9)), target=renderer.target)
 
         def program(*parameters: UOp) -> UOp:
             return UOp(Ops.PROGRAM, arg=info, src=(
@@ -208,15 +225,28 @@ class MetalBVH:
         return program
 
     def intersect(self, origin: Tensor, directions: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        if self.batch_size != 1:
+            raise ValueError("Use intersect_batch for multiple scenes")
         if origin.shape != (3,) or directions.ndim != 2 or directions.shape[1] != 3 or directions.shape[0] == 0:
             raise ValueError("Expected origin (3,) and nonempty directions (rays, 3)")
-        if any(t.dtype != dtypes.float32 or t.device != self.device for t in (origin, directions)):
+        return self.intersect_batch(origin.reshape(1, 3), directions.reshape(1, directions.shape[0], 3))
+
+    def intersect_batch(self, origins: Tensor, directions: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Trace (batch, rays, 3) directions from (batch, 3) origins in one dispatch.
+
+        The four outputs are flat, scene-major tensors of length batch*rays.
+        """
+        if (origins.shape != (self.batch_size, 3) or directions.ndim != 3 or
+                directions.shape[0] != self.batch_size or directions.shape[2] != 3 or directions.shape[1] == 0):
+            raise ValueError(f"Expected origins ({self.batch_size}, 3) and nonempty directions ({self.batch_size}, rays, 3)")
+        if any(t.dtype != dtypes.float32 or t.device != self.device for t in (origins, directions)):
             raise ValueError(f"Rays must be float32 on {self.device}")
-        # Give the origin its own buffer: a camera slice aliases the input buffer,
-        # and this tinygrad version otherwise replays it with stale camera data.
-        origin, directions = origin.clone(), directions.contiguous()
-        hits = Tensor.empty(directions.shape[0], 3, device=self.device, dtype=dtypes.float32)
-        ids = Tensor.empty(directions.shape[0], device=self.device, dtype=dtypes.int32)
-        hits, ids = hits.custom_kernel(ids, origin, directions, self.geometry, self.bounds, self.nodes,
-                                      self.triangle_ids, fxn=self._program(directions.shape[0]))[:2]
+        # Give origins their own buffer: camera slices alias the input buffer,
+        # and this tinygrad version otherwise replays them with stale camera data.
+        origins, directions = origins.clone().contiguous(), directions.contiguous()
+        ray_count = self.batch_size*directions.shape[1]
+        hits = Tensor.empty(ray_count, 3, device=self.device, dtype=dtypes.float32)
+        ids = Tensor.empty(ray_count, device=self.device, dtype=dtypes.int32)
+        hits, ids = hits.custom_kernel(ids, origins, directions, self.geometry, self.bounds, self.nodes,
+                                      self.triangle_ids, self.scene_nodes, fxn=self._program(ray_count))[:2]
         return hits[:,0], ids, hits[:,1], hits[:,2]

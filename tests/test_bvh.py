@@ -44,6 +44,13 @@ class MetalBVHTests(unittest.TestCase):
         Tensor.realize(*outputs)
         return list(zip(*(t.tolist() for t in outputs)))
 
+    def query_batch(self, scenes, origins, directions):
+        bvh = MetalBVH(tuple(TriangleMesh(tuple(triangles)) for triangles in scenes), "METAL")
+        outputs = bvh.intersect_batch(Tensor(origins, device="METAL", dtype=dtypes.float32).realize(),
+                                     Tensor(directions, device="METAL", dtype=dtypes.float32).realize())
+        Tensor.realize(*outputs)
+        return list(zip(*(t.tolist() for t in outputs)))
+
     def test_closest_hit_and_barycentrics_match_scalar_reference(self):
         rng = random.Random(123)
         triangles = []
@@ -104,6 +111,45 @@ class MetalBVHTests(unittest.TestCase):
     def test_empty_scene_returns_explicit_miss(self):
         hits = self.query((), (0, 0, 0), [(0, 0, -1), (0, 1, 0)])
         self.assertEqual(hits, [(1e6, -1, 0.0, 0.0)]*2)
+
+    def test_batch_overlapping_scenes_never_share_hits_and_preserve_local_ties(self):
+        center = Triangle((-1, -1, 0), (1, -1, 0), (0, 1, 0), (1, 0, 0))
+        right = Triangle((3, -1, 2), (5, -1, 2), (4, 1, 2), (0, 1, 0))
+        nearer = Triangle((-1, -1, 2), (1, -1, 2), (0, 1, 2), (0, 0, 1))
+        far_right = Triangle((9, -1, 1), (11, -1, 1), (10, 1, 1), (1, 1, 0))
+        scenes = ((center, right), (nearer, nearer, far_right))
+        directions = [[(0, 0, -1), (4, 0, -1), (10, 0, -2)]]*2
+        hits = self.query_batch(scenes, [(0, 0, 3)]*2, directions)
+        self.assertEqual(hits, [(3.0, 0, 0.25, 0.5), (1.0, 1, 0.25, 0.5), (1e6, -1, 0.0, 0.0),
+                                (1.0, 2, 0.25, 0.5), (1e6, -1, 0.0, 0.0), (1.0, 4, 0.25, 0.5)])
+
+    def test_batch_ragged_trees_with_empty_middle_scene(self):
+        scenes = (tuple(Triangle((x-1, -1, 0), (x+1, -1, 0), (x, 1, 0), (1, 0, 0))
+                        for x in (0, 4, 8)),
+                  (),
+                  tuple(Triangle((x-1, -1, 1), (x+1, -1, 1), (x, 1, 1), (0, 1, 0))
+                        for x in (0, 4, 8, 12, 16)))
+        directions = [[(0, 0, -1), (4, 0, -3), (0, 1, 0)],
+                      [(0, 0, -1), (4, 0, -3), (0, 1, 0)],
+                      [(0, 0, -1), (16, 0, -2), (0, 1, 0)]]
+        hits = self.query_batch(scenes, [(0, 0, 3)]*3, directions)
+        self.assertEqual(hits, [(3.0, 0, 0.25, 0.5), (1.0, 1, 0.25, 0.5), (1e6, -1, 0.0, 0.0),
+                                (1e6, -1, 0.0, 0.0), (1e6, -1, 0.0, 0.0), (1e6, -1, 0.0, 0.0),
+                                (2.0, 3, 0.25, 0.5), (1.0, 7, 0.25, 0.5), (1e6, -1, 0.0, 0.0)])
+
+    def test_batch_all_empty_returns_explicit_misses(self):
+        hits = self.query_batch(((), (), ()), [(0, 0, 0), (1, 2, 3), (-2, 4, 6)],
+                                [[(0, 0, -1), (0, 1, 0)]]*3)
+        self.assertEqual(hits, [(1e6, -1, 0.0, 0.0)]*6)
+
+    def test_batch_uses_each_scenes_origin(self):
+        triangle = Triangle((-1, -1, 0), (1, -1, 0), (0, 1, 0), (1, 0, 0))
+        hits = self.query_batch(((triangle,), (triangle,), (triangle,)),
+                                [(0, 0, 3), (0, 0, 7), (4, 0, 3)],
+                                [[(0, 0, -1), (0, 0, 1)]]*3)
+        self.assertEqual(hits, [(3.0, 0, 0.25, 0.5), (1e6, -1, 0.0, 0.0),
+                                (7.0, 1, 0.25, 0.5), (1e6, -1, 0.0, 0.0),
+                                (1e6, -1, 0.0, 0.0), (1e6, -1, 0.0, 0.0)])
 
 
 if __name__ == "__main__":

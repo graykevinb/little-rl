@@ -115,15 +115,53 @@ Retained command buffers are capped at 1,024; hitting the cap synchronizes and r
 
 **Output lifetime:** TinyJit reuses output storage on replay. Consume each frame before the next render, or use `image.clone().realize()` to keep an independent frame. A renderer instance is not reentrant.
 
+### Independent scene batches
+
+`BatchedRayTracer` accepts a nonempty sequence of independent `TriangleMesh` values. Each scene owns its geometry, materials, BVH root/range, and camera. World coordinates may overlap: rays cannot intersect another batch member. Triangle counts may differ, including empty scenes; geometry is packed without padding to the largest scene.
+
+```python
+from sim.renderer import BatchedRayTracer
+from sim.scene import load_scene, lower_scene
+
+scenes = [
+    load_scene("sim/scenes/demo.toml"),
+    lower_scene({
+        "materials": {"red": {"color": [1.0, 0.0, 0.0]}},
+        "nodes": [{"type": "box", "center": [0.0, 1.0, 0.0],
+                   "size": [2.0, 2.0, 2.0], "material": "red"}],
+    }),
+]
+renderer = BatchedRayTracer(scenes=scenes)
+cameras = renderer.camera(
+    eyes=[(3.2, 2.2, 4.0), (0.0, 1.0, 3.0)],
+    targets=[(0.0, 0.6, 0.0), (0.0, 1.0, 0.0)],
+)
+images = renderer.render(cameras)  # RGB8 Tensor: (2, 128, 128, 3)
+```
+
+`camera(eyes=None, targets=None, ups=None)` uploads float32 `(B, 4, 3)` frames; each supplied sequence must have exactly `B` vectors. Defaults match the single-scene camera. Updating or replacing the camera tensor does not rebuild geometry. Batch size, scene geometry, image dimensions, and FOV are fixed at construction; resolution and FOV are shared across members. Output lifetime and queued-replay synchronization rules above apply to the whole batch. Batch size one retains the leading batch axis.
+
+Metal computes all rays and shading with Tensor operations and traces a packed forest in **one intersection dispatch**, not one render call per scene. Scene-specific node ranges and triangle-prefix offsets isolate intersections and material/normal lookup. CPU/`intersection="tensor"` builds scene-local, 1,024-ray tiles into a single captured graph; Python scene loops run during setup/capture, not JIT replay.
+
+```sh
+uv run main.py --batch-size 8 --benchmark
+# Different descriptor files infer a batch of two:
+uv run main.py --scene world-a.toml --scene world-b.toml --output batch.png
+uv run main.py --scene world-a.toml --scene world-b.toml --benchmark
+```
+
+One descriptor (or the default demo) can be independently loaded `B` times with `--batch-size B`. Multiple `--scene` flags must match an explicitly supplied batch size. PNG output is a horizontal strip in scene order. `--frames` counts timed batches; the benchmark reports batches/sec, images/sec, ms/batch, and megapixels/sec across all members. It excludes readback/PNG encoding and includes final device synchronization.
+
+
 ## Rendering / performance
 
 - One normalized primary ray per pixel, two-sided Möller–Trumbore triangle intersections, nearest-hit selection, and a sky gradient. Ray interval is `(1e-4, 1e6)` world units.
 - `sim/bvh.py` builds a static surface-area BVH on the CPU: splits sweep distinct AABB-center boundaries to minimize child area × triangle count, with at most two triangles per leaf and balanced fallback for coincident centers. Nodes retain depth-first layout and escape indices for stackless traversal. One Metal thread traces one ray, pruning AABBs against the closest distance. Original triangle IDs are retained for Tensor material/normal lookup; exactly equal computed distances prefer the lowest original ID.
 - The closest-hit operation returns float32 distance/u/v and int32 triangle ID (`-1` on miss). It is exposed through `Tensor.custom_kernel()` and a custom PROGRAM UOp; traversal is handwritten Metal, not a portable algorithm expressed in UOps. All resources are ordinary tinygrad buffers. Ray generation, barycentric normal interpolation, material lookup, checker evaluation, shading, and RGB8 conversion remain standard Tensor operations.
-- Geometry, BVH buffers, and pixel rays are precomputed once. The ray origin is copied into a dedicated 12-byte GPU buffer before the hit query: leaving it as a camera-buffer view produced stale-origin results during JIT replay in this tinygrad version. No per-frame CPU readback or scene upload is needed.
+- Geometry, BVH buffers, and pixel rays are precomputed once. Ray origins are copied into a dedicated GPU buffer (12 bytes per scene) before the hit query: leaving them as camera-buffer views produced stale-origin results during JIT replay in this tinygrad version. No per-frame CPU readback or scene upload is needed.
 - The Tensor reference path broadcasts intersections in tiles of at most 1,024 rays, followed by nearest-distance/index reductions. Its work remains linear in scene triangle count per pixel. The BVH path traces the full ray buffer without allocating ray × triangle candidate tensors.
 - Ambient plus directional diffuse lighting. Spheres interpolate vertex normals; boxes/quads use flat face normals. RGB is linearly quantized, without gamma correction.
-- No secondary rays, shadows, reflections, antialiasing, external mesh import, or batching. Camera input and device-resident output remain separate from CLI/image I/O for future batching.
+- No secondary rays, shadows, reflections, antialiasing, or external mesh import. Independent-scene batching is supported; camera input and device-resident output remain separate from CLI/image I/O.
 - `tinygrad==0.14.0` is pinned for reproducibility. The custom PROGRAM and queued graph replay integrations use internal, version-sensitive compiler, UOp, and Metal interfaces. The hit query is not differentiable. BVH geometry is static; changing geometry requires constructing a new renderer.
 
 ### Observed benchmark
@@ -154,8 +192,22 @@ Production queued-replay CLI smoke, including synchronization before/after the t
 
 These are later runs, not a new same-run comparison against the historical commit. Throughput varies with run conditions; these are fixed-camera observations on this machine, not portable performance guarantees.
 
-Verification: **30 regression tests** passed, including closest-hit distance/ID/barycentrics against an independent scalar reference, traversal-order-independent exact ties, coincident-center fallback, overlapping bounds, parallel rays, back faces, empty scenes, rectangular images, camera-buffer rebinding, saved frames across queued replay, and updates to an existing camera buffer. A 12,000-frame tuned smoke preserved the default image byte-for-byte, reached **5,709.7 FPS**, and retained at most **1,024 command buffers**. Six queued GPU snapshots across three camera views matched eager BVH output byte-for-byte, both with normal replay and `PROFILE=1`. CPU rendering and `JIT=2` CLI replay were also exercised. Earlier historical/current default images matched byte-for-byte in the hierarchy comparison.
+Verification: **38 regression tests** passed, covering scalar hit references, exact ties, overlapping independent worlds, ragged BVH forests, empty members/all-empty batches, scene-specific origins, material/checker lookup, batch ordering, camera-row isolation, saved frames, and camera-buffer updates on Metal and CPU. A three-scene full-resolution batch (674/94/0 triangles) matched separate Metal renderers byte-for-byte, including isolated camera changes and a saved GPU batch. A 1,200-batch timed replay preserved output, used one intersection dispatch and eight kernels per batch, and invoked Python tracing only twice during setup. Distinct-scene CLI strips were rendered and visually inspected on Metal and CPU; invalid size/count combinations failed with parser errors. Earlier queued scalar smoke verified 12,000 frames with at most 1,024 retained command buffers, and exercised profiling and `JIT=2`.
 
 **Numerical boundary caveat:** the third smoke view had 43 CPU/BVH checker-edge pixel differences. Hit IDs matched and distances/barycentrics agreed within float32 rounding; positions lay within float32 rounding of integer checker coordinates. A one-ULP distance difference can change `floor()` and therefore select the other checker color. No checker snapping or extra tolerance was added to rendering.
 
 The previously observed black-output failure in the tuned full-image **Tensor Metal graph** path has not been fixed globally. Use `JIT=2` (no graph batching) when benchmarking that reference path on this machine. The new BVH graph path was separately validated with `BEAM=2 JITBEAM=2`, including moving cameras and image readback.
+
+### Observed independent-scene batch throughput
+
+Later `BEAM=2 JITBEAM=2` smoke measurements at **128×128 per image**, including synchronized completion and excluding compilation/readback/encoding:
+
+| Batch | Triangles per scene | Timed batches | Batches/sec | Images/sec | ms/batch |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 674 | 1,000 | 5,460.1 | 5,460.1 | 0.1831 |
+| 4 | 674 each | 300 | 2,852.9 | 11,411.6 | 0.3505 |
+| 8 | 674 each | 300 | 1,528.7 | 12,229.3 | 0.6542 |
+| 3 | 674 / 94 / 0 | 1,200 | 4,489.5 | 13,468.6 | 0.2227 |
+
+Repeated-demo members have separate packed trees/geometry; the mixed workload additionally verifies different worlds and empty-scene handling. These are fixed-camera throughput observations, not per-image latency or guarantees for changing geometry.
+
