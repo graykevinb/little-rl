@@ -1,0 +1,23 @@
+version = 1
+revision = 3
+requires-python = ">=3.14"
+
+[[package]]
+name = "rl-robot"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "tinygrad" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "tinygrad", specifier = "==0.14.0" }]
+
+[[package]]
+name = "tinygrad"
+version = "0.14.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ca/91/08bcf49cb05ddd63106552c120318e6bacfca392b0f5888c298c601310a8/tinygrad-0.14.0.tar.gz", hash = "sha256:437be6bb7481ec26e332e4f4342f6ea09e41258e62c5c09f4a9ed7aeb7829a07", size = 2660069, upload-time = "2026-08-24T22:53:11.682Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e5/47/18446b91a1ae8cf4ce216c024e6cc93bbff6c0e5667baac7f5dacec0d065/tinygrad-0.14.0-py3-none-any.whl", hash = "sha256:d2a5bea33c637fdf105963632329876b3d3253d38295ac1ffd2ff81646d93be3", size = 2757442, upload-time = "2026-08-24T22:53:10.116Z" },
+]
