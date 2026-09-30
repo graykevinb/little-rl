@@ -1,6 +1,6 @@
 # rl-robot
 
-Tinygrad triangle ray tracing for simulation scenes. Default output is **128×128 RGB8**. The accelerated kernel supports **Metal and CPU**; Metal is automatically selected on the development Mac.
+Triangle ray tracing expressed entirely with ordinary tinygrad **Tensor operations** and **TinyJit**. Default output is **128×128 RGB8**. Uses tinygrad's selected backend; exercised on Metal and CPU. There are no handwritten Metal/C kernels or custom UOps.
 
 ## Run
 
@@ -16,7 +16,7 @@ uv run main.py --device CPU
 uv run python -m unittest discover -s tests -v
 ```
 
-The benchmark excludes descriptor loading, triangulation, BVH construction/upload, camera setup, ray precomputation, compilation, JIT capture, CPU readback, and PNG encoding. It synchronizes the device before and after the timed loop and reports FPS, amortized milliseconds/frame, and megapixels/second. It repeatedly renders a fixed camera: rendering throughput, not end-to-end observation latency or a varying-camera workload.
+The benchmark excludes descriptor loading, triangulation, scene upload/precomputation, camera setup, ray precomputation, compilation, JIT capture, CPU readback, and PNG encoding. It synchronizes the device before and after the timed loop and reports FPS, amortized milliseconds/frame, and megapixels/second. It repeatedly renders a fixed camera: rendering throughput, not end-to-end observation latency or a varying-camera workload.
 
 ## Human-readable scenes
 
@@ -109,14 +109,14 @@ pixels = image.data().tobytes()  # explicit synchronized CPU readback
 ## Rendering / performance
 
 - One normalized primary ray per pixel, two-sided Möller–Trumbore triangle intersections, nearest-hit selection, and a sky gradient. Ray interval is `(1e-4, 1e6)` world units.
-- Static median-split BVH with four-triangle leaves and depth-first escape indices. Each ray traverses without a stack or a full ray-by-triangle intermediate tensor.
-- One fused trace/shade/output kernel, launched through tinygrad's custom PROGRAM API and replayed with TinyJit. Scene buffers and pixel rays are uploaded/precomputed once. No per-frame host image copies or scene uploads.
+- Brute-force ray/triangle intersections are broadcast in tiles of at most 1,024 rays, followed by nearest-distance/index reductions. Pairwise intermediates scale with tile rays × scene triangles, rather than full image pixels × triangles. Total intersection work remains linear in triangle count per pixel; there is no BVH.
+- Intersection, nearest-hit selection, barycentric normal interpolation, material lookup, checker evaluation, shading, and RGB8 conversion all use standard Tensor operations. Tinygrad generates the backend kernels and TinyJit replays them. Geometry and pixel rays are precomputed once, with no per-frame host image copies or scene uploads.
 - Ambient plus directional diffuse lighting. Spheres interpolate vertex normals; boxes/quads use flat face normals. RGB is linearly quantized, without gamma correction.
 - No secondary rays, shadows, reflections, antialiasing, external mesh import, or batching. Camera input and device-resident output remain separate from CLI/image I/O for future batching.
-- The custom PROGRAM integration uses tinygrad internals, so the exercised `tinygrad==0.14.0` dependency is pinned. Metal uses GPU threads; CPU uses the same traversal algorithm compiled as C and is not a parallel CPU renderer.
+- `tinygrad==0.14.0` is pinned for reproducibility. No backend-specific compiler, raw source, custom PROGRAM, or custom UOp integration is used. The old `sim/bvh.py` and `sim/triangle_kernel.py` modules have been removed.
 
 ### Observed benchmark
 
-The development Mac's Metal backend rendered 1,000 warmed-up 128×128 frames of the **674-triangle** demo in **0.195422 s**: **5,117.1 FPS**, **0.1954 ms/frame**, **83.84 Mpixels/s**. Fixed-camera throughput on this machine, not a portable performance guarantee.
+The development Mac's Metal backend rendered 1,000 warmed-up 128×128 frames of the **674-triangle** demo in **14.387883 s**: **69.5 FPS**, **14.3879 ms/frame**, **1.14 Mpixels/s**. This native Tensor baseline is substantially slower than the previous handwritten BVH kernel. Further optimization is deferred pending profiling; no custom UOps have been introduced. Fixed-camera throughput on this machine, not a portable performance guarantee.
 
-Verification includes 20 geometry/render regressions and an independent brute-force comparison: a composed quad/box/sphere scene's 768 pixels matched exactly on both Metal and CPU.
+Verification includes geometry/render regressions (including rectangular ray-tile ordering) and an independent brute-force comparison: a composed quad/box/sphere scene's 1,280 pixels matched exactly on both Metal and CPU.

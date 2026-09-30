@@ -1,3 +1,4 @@
+import math
 import unittest
 
 from sim.renderer import RayTracer
@@ -9,7 +10,7 @@ class RayTracerTests(unittest.TestCase):
     def triangle(z, color):
         return Triangle((-1.0, 0.0, z), (1.0, 0.0, z), (0.0, 2.0, z), color)
 
-    def test_nearest_hit_across_bvh_leaves(self):
+    def test_nearest_hit_is_independent_of_scene_order(self):
         near = self.triangle(1.0, (1.0, 0.0, 0.0))
         far = tuple(self.triangle(-float(z), (0.0, 1.0, 0.0)) for z in range(1, 10))
         for triangles in ((near, *far), (*reversed(far), near)):
@@ -56,6 +57,23 @@ class RayTracerTests(unittest.TestCase):
             renderer.render(toward)
         self.assertEqual(renderer.render(away).data().tobytes(), bytes((74, 102, 150)))
         self.assertEqual(renderer.render(toward).data().tobytes(), bytes((96, 0, 0)))
+
+    def test_rectangular_image_preserves_pixel_order_across_ray_tiles(self):
+        width, height = 35, 31
+        offscreen = Triangle((100.0, 100.0, 0.0), (101.0, 100.0, 0.0), (100.0, 101.0, 0.0), (1.0, 0.0, 0.0))
+        renderer = RayTracer(width, height, scene=TriangleMesh((offscreen,)), fov_degrees=60.0)
+        camera = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 0.0))
+        actual = renderer.render(camera).data().tobytes()
+        expected = bytearray()
+        scale = math.tan(math.radians(60.0) / 2)
+        for row in range(height):
+            y = scale - (row + 0.5) * 2*scale/height
+            for column in range(width):
+                x = (column + 0.5) * 2*scale/height - scale*width/height
+                sky = 0.5 + 0.5*y/math.sqrt(x*x + y*y + 1)
+                expected.extend(int(c*255 + 0.5) for c in (0.18 + 0.22*sky, 0.25 + 0.30*sky, 0.38 + 0.42*sky))
+        self.assertEqual(len(actual), len(expected))
+        self.assertLessEqual(max(abs(a-b) for a, b in zip(actual, expected)), 1)
 
 
 if __name__ == "__main__":

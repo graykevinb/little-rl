@@ -1,12 +1,10 @@
-"""Single-primary-ray triangle renderer with a static BVH and GPU-resident output."""
+"""Triangle ray tracing expressed entirely with tinygrad Tensor operations."""
 
 import math
 
 from tinygrad import Device, Tensor, TinyJit, dtypes
 
-from sim.bvh import TRIANGLE_STRIDE, build_bvh
 from sim.scene import DEMO_SCENE_PATH, TriangleMesh, Vec3, load_scene
-from sim.triangle_kernel import trace_program
 
 
 def _unit(v: Vec3) -> Vec3:
@@ -20,8 +18,14 @@ def _cross(a: Vec3, b: Vec3) -> Vec3:
     return (a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0])
 
 
+def _cross_tensor(a: Tensor, b: Tensor) -> Tensor:
+    return Tensor.stack(a[..., 1]*b[..., 2] - a[..., 2]*b[..., 1],
+                        a[..., 2]*b[..., 0] - a[..., 0]*b[..., 2],
+                        a[..., 0]*b[..., 1] - a[..., 1]*b[..., 0], dim=-1)
+
+
 class RayTracer:
-    """JIT-replayed, two-sided triangle intersections through a stackless BVH.
+    """JIT-replayed, two-sided triangle intersections using ordinary Tensor ops.
 
     Scene/resolution/FOV are fixed at construction; camera is a dynamic GPU input.
     render() returns a realized (height, width, 3) uint8 device tensor. JIT replay
@@ -37,12 +41,25 @@ class RayTracer:
         self.width, self.height = width, height
         self.device = Device.canonicalize(device)
         self.scene = scene if scene is not None else load_scene(DEMO_SCENE_PATH)
-        bvh = build_bvh(self.scene)
-        # Nonempty storage for the empty-scene case; node_count=0 skips traversal.
-        self.triangles = Tensor(bvh.triangles or ((0.0,) * TRIANGLE_STRIDE,), device=self.device, dtype=dtypes.float32).realize()
-        self.bounds = Tensor(bvh.bounds or ((0.0,) * 6,), device=self.device, dtype=dtypes.float32).realize()
-        self.nodes = Tensor(bvh.nodes or ((0, 0, 0),), device=self.device, dtype=dtypes.int32).realize()
-        self._program = trace_program(self.device, width * height, len(bvh.nodes))
+        if self.scene.triangles:
+            triangles = self.scene.triangles
+            vertices = Tensor([(t.v0, t.v1, t.v2) for t in triangles],
+                              device=self.device, dtype=dtypes.float32).realize()
+            self.v0 = vertices[:, 0].contiguous().realize()
+            self.e1 = (vertices[:, 1] - self.v0).contiguous().realize()
+            self.e2 = (vertices[:, 2] - self.v0).contiguous().realize()
+            face_normals = _cross_tensor(self.e1, self.e2)
+            area = face_normals.square().sum(axis=-1).sqrt()
+            self.det_epsilon = (area * 1e-8).realize()
+            flat_normals = face_normals / area.unsqueeze(-1)
+            smooth = Tensor([t.normals is not None for t in triangles], device=self.device, dtype=dtypes.bool)
+            normals = Tensor([t.normals or ((0.0, 0.0, 0.0),) * 3 for t in triangles],
+                             device=self.device, dtype=dtypes.float32)
+            self.normals = smooth.reshape(-1, 1, 1).where(normals, flat_normals.unsqueeze(1)).contiguous().realize()
+            self.colors = Tensor([t.color for t in triangles], device=self.device, dtype=dtypes.float32).realize()
+            self.checker_colors = Tensor([t.checker_color or t.color for t in triangles],
+                                         device=self.device, dtype=dtypes.float32).realize()
+            self.checker_scale = Tensor([t.checker_scale for t in triangles], device=self.device, dtype=dtypes.float32).realize()
 
         # Pixel-center pinhole rays. Normalize once, not on every frame.
         scale = math.tan(math.radians(fov_degrees) / 2)
@@ -51,7 +68,7 @@ class RayTracer:
         y = (scale - (Tensor.arange(height, dtype=dtypes.float32).to(self.device) + 0.5)
              * (2 * scale / height)).reshape(height, 1).expand(height, width)
         inv_length = (x*x + y*y + 1).rsqrt()
-        # Raw kernels require real float32 storage, even for constant pinhole rays.
+        # Materialize pinhole rays once, including constant graphs at 1x1.
         self.rays = Tensor.stack(x * inv_length, y * inv_length, inv_length, dim=-1).cast(dtypes.float32).clone(self.device).realize()
         self._render = TinyJit(self._trace)
 
@@ -75,6 +92,47 @@ class RayTracer:
         Device[self.device].synchronize()
 
     def _trace(self, camera: Tensor) -> Tensor:
-        output = Tensor.empty(self.height, self.width, 3, device=self.device, dtype=dtypes.uint8)
-        return output.custom_kernel(camera, self.rays, self.triangles, self.bounds, self.nodes,
-                                    fxn=self._program)[0].realize()
+        rays = self.rays.reshape(-1, 3)
+        # Bound pairwise intermediates by ray tile size, not full image size.
+        tiles = [self._trace_rays(rays[start:start+1024], camera) for start in range(0, self.width*self.height, 1024)]
+        rgb = Tensor.cat(*tiles, dim=0).reshape(self.height, self.width, 3)
+        return (rgb.clip(0, 1) * 255 + 0.5).cast(dtypes.uint8).contiguous().realize()
+
+    def _trace_rays(self, rays: Tensor, camera: Tensor) -> Tensor:
+        direction = (rays.unsqueeze(-1) * camera[1:4].unsqueeze(0)).sum(axis=1)
+        sky = (direction[:, 1] * 0.5 + 0.5).clip(0, 1)
+        background = Tensor.stack(0.18 + 0.22*sky, 0.25 + 0.30*sky, 0.38 + 0.42*sky, dim=-1)
+        if not self.scene.triangles:
+            return background
+
+        # Broadcast (rays, 1, 3) against (1, triangles, 3).
+        # Two-sided Möller–Trumbore; parallel rays use a safe denominator.
+        p = _cross_tensor(direction.unsqueeze(1), self.e2.unsqueeze(0))
+        determinant = (self.e1.unsqueeze(0) * p).sum(axis=-1)
+        nonparallel = determinant.abs() > self.det_epsilon.unsqueeze(0)
+        inverse = nonparallel.where(determinant, 1.0).reciprocal()
+        s = camera[0].unsqueeze(0) - self.v0
+        u = (s.unsqueeze(0) * p).sum(axis=-1) * inverse
+        q = _cross_tensor(s, self.e1)
+        v = (direction.unsqueeze(1) * q.unsqueeze(0)).sum(axis=-1) * inverse
+        distance = (self.e2 * q).sum(axis=-1).unsqueeze(0) * inverse
+        valid = nonparallel & (u >= -1e-6) & (v >= -1e-6) & (u + v <= 1.000001)
+        valid = valid & (distance > 1e-4) & (distance < 1e6)
+        distances = valid.where(distance, 1e6)
+        nearest = distances.min(axis=1)
+        index = distances.argmin(axis=1)
+        selection = index.unsqueeze(1)
+        hit_u = u.gather(1, selection).squeeze(1)
+        hit_v = v.gather(1, selection).squeeze(1)
+
+        normals = self.normals[index]
+        normal = (normals[:, 0] * (1 - hit_u - hit_v).unsqueeze(1)
+                  + normals[:, 1] * hit_u.unsqueeze(1) + normals[:, 2] * hit_v.unsqueeze(1))
+        normal = normal * normal.square().sum(axis=-1, keepdim=True).maximum(1e-20).rsqrt()
+        diffuse = (-0.4364357805*normal[:, 0] + 0.8728715609*normal[:, 1] + 0.2182178902*normal[:, 2]).clip(0, 1)
+        position = camera[0].unsqueeze(0) + direction * nearest.unsqueeze(1)
+        scale = self.checker_scale[index]
+        checker = ((position[:, 0]/scale).floor() + (position[:, 2]/scale).floor()) % 2 != 0
+        color = checker.unsqueeze(1).where(self.checker_colors[index], self.colors[index])
+        rgb = color * (0.2 + 0.8*diffuse).unsqueeze(1)
+        return (nearest < 1e6).unsqueeze(1).where(rgb, background)
