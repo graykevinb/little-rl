@@ -6,11 +6,11 @@ Triangle ray tracing with tinygrad **Tensor operations** and **TinyJit**, accele
 
 ```sh
 uv sync
-uv run main.py                         # writes render.png using sim/scenes/demo.toml
-uv run main.py --scene sim/scenes/demo.toml --output scene.png
+uv run main.py                         # writes render.png using the Python demo
+uv run main.py --maze 16 12 --seed 42 --batch-size 8 --output mazes.png
 uv run main.py --benchmark             # 1,000 timed frames after 10 warmup frames
 uv run main.py --benchmark --frames 10000
-uv run main.py --scene my_scene.toml --benchmark
+uv run main.py --maze 16 12 --seed 42 --batch-size 8 --benchmark
 uv run main.py --width 256 --height 128 --device METAL
 uv run main.py --device CPU
 uv run main.py --intersection bvh --benchmark
@@ -19,54 +19,39 @@ JIT=2 BEAM=2 JITBEAM=2 uv run main.py --intersection tensor --benchmark
 uv run python -m unittest discover -s tests -v
 ```
 
-The benchmark excludes descriptor loading, triangulation, BVH construction, scene upload/precomputation, camera setup, ray precomputation, compilation, JIT capture, CPU readback, and PNG encoding. It synchronizes the device before and after the timed loop and reports FPS, amortized milliseconds/frame, and megapixels/second. It repeatedly renders a fixed camera: rendering throughput, not end-to-end observation latency or a varying-camera workload.
+The benchmark excludes scene generation, triangulation, BVH construction, scene upload/precomputation, camera setup, ray precomputation, compilation, JIT capture, CPU readback, and PNG encoding. It synchronizes the device before and after the timed loop and reports FPS, amortized milliseconds/frame, and megapixels/second. It repeatedly renders a fixed camera: rendering throughput, not end-to-end observation latency or a varying-camera workload.
 
-## Human-readable scenes
+## In-memory Python scenes
 
-Scene files are TOML, parsed with the standard library. Define named materials, reusable object nodes, and a list of root nodes. Objects can contain groups, primitives, and references to other objects; each reference expands into its own transformed triangles.
+Scene descriptors are Python dictionaries passed to `sim.scene.lower_scene`.
+There is no text parser, scene-file loading, or `--scene` flag. Named materials,
+reusable objects, groups, primitives, and instance transforms retain their existing
+lowering semantics; no generated environment is written to disk.
 
-```toml
-[materials.red]
-color = [0.9, 0.2, 0.1]
+```python
+from sim.scene import lower_scene
 
-[materials.floor]
-color = [0.65, 0.65, 0.65]
-checker_color = [0.35, 0.35, 0.35]
-checker_scale = 1.0
-
-[objects.ball]
-type = "sphere"
-radius = 0.5
-segments = 16
-rings = 8
-material = "red"
-
-[objects.pedestal]
-type = "box"
-size = [1.0, 0.5, 1.0]
-material = "red"
-
-[objects.assembly]
-type = "group"
-children = [
-    { object = "pedestal", translate = [0.0, 0.25, 0.0] },
-    { object = "ball", translate = [0.0, 1.0, 0.0] },
-]
-
-[[nodes]]
-object = "assembly"
-translate = [-1.0, 0.0, 0.0]
-rotate = [0.0, 30.0, 0.0]
-
-[[nodes]]
-object = "assembly"
-translate = [1.0, 0.0, 0.0]
-scale = [0.75, 0.75, 0.75]
-
-[[nodes]]
-type = "quad"
-material = "floor"
-vertices = [[-10, 0, -10], [-10, 0, 10], [10, 0, 10], [10, 0, -10]]
+mesh = lower_scene({
+    "materials": {
+        "red": {"color": [0.9, 0.2, 0.1]},
+        "floor": {"color": [0.65, 0.65, 0.65],
+                  "checker_color": [0.35, 0.35, 0.35], "checker_scale": 1.0},
+    },
+    "objects": {
+        "ball": {"type": "sphere", "radius": 0.5, "material": "red"},
+        "assembly": {"type": "group", "children": [
+            {"type": "box", "size": [1, 0.5, 1], "material": "red",
+             "translate": [0, 0.25, 0]},
+            {"object": "ball", "translate": [0, 1, 0]},
+        ]},
+    },
+    "nodes": [
+        {"object": "assembly", "translate": [-1, 0, 0], "rotate": [0, 30, 0]},
+        {"object": "assembly", "translate": [1, 0, 0], "scale": [0.75]*3},
+        {"type": "quad", "material": "floor",
+         "vertices": [[-10, 0, -10], [-10, 0, 10], [10, 0, 10], [10, 0, -10]]},
+    ],
+})
 ```
 
 ### Descriptor contract
@@ -83,19 +68,19 @@ Root fields `materials`, `objects`, and `nodes` are optional; an empty scene ren
 
 Every node accepts `translate`, `rotate`, and `scale`, each a three-component vector. Rotation is in **degrees**, applied X, then Y, then Z. Local transforms are `T @ Rz @ Ry @ Rx @ S`; world transforms are `parent @ local`. Scale defaults to ones, translation/rotation to zero. Nonuniform and negative nonzero scales are supported: smooth normals use inverse transpose, and mirrored winding is corrected. All positions/normals are baked into world-space triangles before rendering.
 
-Each primitive needs a `material`, either directly or through a group/reference override. An explicitly material-bearing group/reference overrides **all** descendant materials; the outermost override wins. Otherwise a primitive's own material applies. This allows recoloring reusable objects without modifying their definitions. Nested groups can use inline `children` arrays or TOML `[[nodes.children]]` / `[[objects.NAME.children]]` tables.
+Each primitive needs a `material`, either directly or through a group/reference override. An explicitly material-bearing group/reference overrides **all** descendant materials; the outermost override wins. Otherwise a primitive's own material applies. This allows recoloring reusable objects without modifying their definitions. Groups hold Python `children` lists or tuples.
 
 Materials require linear `color = [r, g, b]`, each component in `[0, 1]`. Optional `checker_color` and positive `checker_scale` define a checker using world-space `floor(x / scale) + floor(z / scale)` parity; checkers are not object-local textures.
 
-The existing demo is entirely described in `sim/scenes/demo.toml`: a reusable unit sphere instanced three times inside a reusable group, plus a checker quad. It lowers to **674 triangles**. The old infinite ground plane is now a finite 2,000×2,000 quad at `y=0`; sphere silhouettes follow their tessellation.
+`sim.scene.demo_scene()` constructs a reusable unit sphere instanced three times inside a group, plus a checker quad. It lowers to **674 triangles**. The ground is a finite 2,000×2,000 quad at `y=0`; sphere silhouettes follow their tessellation.
 
 ## Simulation API
 
 ```python
 from sim.renderer import RayTracer
-from sim.scene import load_scene
+from sim.scene import demo_scene
 
-mesh = load_scene("sim/scenes/demo.toml")
+mesh = demo_scene()
 renderer = RayTracer(scene=mesh)
 camera = renderer.camera(eye=(3.2, 2.2, 4.0), target=(0.0, 0.6, 0.0))
 image = renderer.render(camera)  # realized uint8 Tensor: (128, 128, 3)
@@ -103,7 +88,7 @@ image = renderer.render(camera)  # realized uint8 Tensor: (128, 128, 3)
 pixels = image.data().tobytes()  # explicit synchronized CPU readback
 ```
 
-`lower_scene(descriptor)` also accepts the equivalent Python dictionary. `Triangle` and `TriangleMesh` in `sim.scene` allow direct mesh construction; direct callers must supply valid triangle/material data and unit vertex normals when present. The old `Sphere`, `DEMO_SCENE`, and `spheres=` rendering API and all analytic intersection code have been removed.
+`lower_scene(descriptor)` accepts an in-memory Python dictionary. `Triangle` and `TriangleMesh` in `sim.scene` allow direct mesh construction; direct callers must supply valid triangle/material data and unit vertex normals when present.
 
 `camera()` creates a realized float32 `(4, 3)` tensor containing eye/right/up/forward. Camera values are dynamic JIT inputs: new cameras do not require rebuilding the renderer. Scene geometry, resolution, and FOV are fixed at construction. `render()` enqueues device work; use `synchronize()` when timing completion.
 
@@ -121,10 +106,10 @@ Retained command buffers are capped at 1,024; hitting the cap synchronizes and r
 
 ```python
 from sim.renderer import BatchedRayTracer
-from sim.scene import load_scene, lower_scene
+from sim.scene import demo_scene, lower_scene
 
 scenes = [
-    load_scene("sim/scenes/demo.toml"),
+    demo_scene(),
     lower_scene({
         "materials": {"red": {"color": [1.0, 0.0, 0.0]}},
         "nodes": [{"type": "box", "center": [0.0, 1.0, 0.0],
@@ -145,12 +130,71 @@ Metal computes all rays and shading with Tensor operations and traces a packed f
 
 ```sh
 uv run main.py --batch-size 8 --benchmark
-# Different descriptor files infer a batch of two:
-uv run main.py --scene world-a.toml --scene world-b.toml --output batch.png
-uv run main.py --scene world-a.toml --scene world-b.toml --benchmark
+uv run main.py --maze 16 12 --seed 42 --batch-size 8 --output batch.png
+uv run main.py --maze 16 12 --seed 42 --batch-size 8 --benchmark
 ```
 
-One descriptor (or the default demo) can be independently loaded `B` times with `--batch-size B`. Multiple `--scene` flags must match an explicitly supplied batch size. PNG output is a horizontal strip in scene order. `--frames` counts timed batches; the benchmark reports batches/sec, images/sec, ms/batch, and megapixels/sec across all members. It excludes readback/PNG encoding and includes final device synchronization.
+Without `--maze`, `--batch-size B` constructs independent Python demos. With `--maze COLUMNS ROWS`, it generates `B` independent mazes. PNG output is a horizontal strip in scene order. `--frames` counts timed batches; the benchmark reports batches/sec, images/sec, ms/batch, and megapixels/sec across all members. It excludes generation/readback/PNG encoding and includes final device synchronization.
+
+### Seeded closed maze batches
+
+`generate_maze(width, height, seed, wall_height=2.0)` returns an immutable `Maze`
+with wall topology and a renderable `scene`. Iterative randomized DFS carves a
+connected spanning tree: every cell is reachable, there are no passage cycles,
+and every perimeter edge stays closed. A 1×1 maze and single-row/column grids
+are supported. Dimensions and batch sizes must be positive integers.
+
+The grid occupies `x=[0,width]`, `z=[0,height]`, with floor `y=0`. Each cell is
+exactly 1×1 m. Walls are zero-thickness, two-sided quads on integer cell edges;
+they do not consume corridor width. Walls default to 2 m high (`--wall-height`).
+There is no ceiling. `horizontal_walls[z][x]` marks the edge from `(x,z)` to
+`(x+1,z)`; `vertical_walls[z][x]` marks `(x,z)` to `(x,z+1)`. `True` means closed.
+These arrays are available to a future dynamics/collision implementation; the
+current API supplies observations, not robot motion, rewards, or a policy.
+
+```python
+from sim.environments import MazeEnvironments
+
+environments = MazeEnvironments(seed=42, grid_width=16, grid_height=12,
+                                width=128, height=128, device="METAL")
+batch = environments.next_batch(32)
+observations = batch.render()  # device uint8 Tensor: (32, 128, 128, 3)
+
+# Camera frames are dynamic; update from your robot poses before each observation.
+cameras = batch.renderer.camera(
+    eyes=[maze.spawn_eye for maze in batch.mazes],
+    targets=[maze.spawn_target for maze in batch.mazes],
+)
+batch.cameras.assign(cameras).realize()
+observations = batch.render()
+# Consume observations in training before another render reuses this storage.
+
+batch = environments.next_batch(32)  # fresh geometry, BVHs, cameras and JIT
+observations = batch.render()
+batch.renderer.synchronize()
+```
+
+`MazeGenerator(seed, width, height).next_batch(B)` is the geometry-only API.
+It uses a private RNG and unique per-maze seeds; equal stream seeds and grid
+parameters reproduce the same ordered environments independently of request
+grouping. Each `Maze.seed` can reproduce that environment with `generate_maze`.
+Different seeds need not yield different topology, especially on tiny grids.
+
+`MazeEnvironments` retains only `current`. Replacement synchronizes outstanding
+work and builds a new renderer rather than replaying stale scene bindings.
+Drop caller references to old batches to release their geometry/capture storage;
+retained old batches remain independently renderable. Generation/upload and JIT
+warmup are reset-time costs, not part of warmed rendering throughput.
+All batch sizes, including one, retain the leading batch axis.
+The CLI viewer rotates cameras inside the first cell rather than outside the maze.
+
+Maze verification: 47 regressions passed, including CPU/Metal batch replacement
+after JIT capture. A Metal smoke run rendered and inspected four 8×6 mazes;
+successive batches of sizes 4, 4, and 1 with camera updates matched independent
+single-scene renders. Singleton CPU PNG output and mixed-FP16 Metal benchmarking
+were also exercised. The native CLI viewer displayed four rotating maze cameras
+and exited cleanly after the finite smoke run.
+
 
 ### Metal debug viewer
 
@@ -164,21 +208,22 @@ The native macOS window shows every batch member in scene order, with zero-based
 Training-loop integration:
 
 ```python
-from sim.renderer import BatchedRayTracer
-from sim.scene import load_scene
+from sim.environments import MazeEnvironments
 from sim.viewer import MetalBatchViewer
 
-scenes = [load_scene("sim/scenes/demo.toml") for _ in range(8)]
-renderer = BatchedRayTracer(scenes=scenes, device="METAL")
-cameras = renderer.camera()
+environments = MazeEnvironments(seed=42, grid_width=16, grid_height=12, device="METAL")
+batch = environments.next_batch(8)
+renderer = batch.renderer
 
 with MetalBatchViewer(device=renderer.device, max_fps=30) as viewer:
     for step in range(10_000):
-        observations = renderer.render(cameras)
+        if step and step % 1000 == 0:
+            batch = environments.next_batch(8)
+        observations = batch.render()
         viewer.update(observations, step=step)
         # Use observations directly in your policy/training operations.
         # Closing the debug window does not break this loop.
-renderer.synchronize()
+batch.renderer.synchronize()
 ```
 
 `update()` accepts already-realized, contiguous RGB8 tensors shaped `(H, W, 3)` or `(B, H, W, 3)` on the viewer's Metal device. Contiguous slices are supported, including unaligned RGB byte offsets. Unsupported dtype/device, unrealized tensors, and noncontiguous views are rejected rather than silently converted or copied.

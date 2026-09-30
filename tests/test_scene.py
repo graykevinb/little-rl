@@ -1,10 +1,8 @@
 import math
-import tempfile
 import unittest
 from collections import Counter
-from pathlib import Path
 
-from sim.scene import DEMO_SCENE_PATH, TriangleMesh, load_scene, lower_scene
+from sim.scene import TriangleMesh, demo_scene, lower_scene
 
 
 def subtract(a, b):
@@ -152,7 +150,7 @@ class SceneTests(unittest.TestCase):
         self.assertEqual(objects["leaf"]["material"], "red")
 
     def test_demo_scene_geometry_and_materials(self):
-        mesh = load_scene(DEMO_SCENE_PATH)
+        mesh = demo_scene()
         sphere_count = 2 * 16 * 7
         self.assertEqual(len(mesh.triangles), 3 * sphere_count + 2)
         expected = (((-1.1, 0.65, 0), 0.65, (0.9, 0.22, 0.12)),
@@ -171,25 +169,6 @@ class SceneTests(unittest.TestCase):
             self.assertEqual(triangle.checker_scale, 1)
             self.assertTrue(all(v[1] == 0 for v in (triangle.v0, triangle.v1, triangle.v2)))
 
-    def test_nested_toml_group_tables(self):
-        text = '''
-[materials.white]
-color = [1, 1, 1]
-[objects.block]
-type = "box"
-size = [1, 2, 3]
-[[nodes]]
-type = "group"
-material = "white"
-translate = [1, 2, 3]
-[[nodes.children]]
-object = "block"
-'''
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "scene.toml"
-            path.write_text(text)
-            mesh = load_scene(path)
-        self.assert_closed_outward(mesh, (1, 2, 3))
 
     def test_malformed_nodes_materials_and_geometry(self):
         quad = {"type": "quad", "material": "red", "vertices": [
@@ -246,16 +225,11 @@ object = "block"
         with self.assertRaisesRegex(ValueError, "singular"):
             self.scene({"type": "group", "scale": [1e-200, 1e-200, 1e-200], "children": []})
 
-    def test_rejects_invalid_root_and_toml(self):
+    def test_rejects_invalid_root(self):
         for descriptor in ({"extra": 1}, {"nodes": {}}, {"materials": []}, {"objects": []}, []):
             with self.subTest(descriptor=descriptor):
                 with self.assertRaises(ValueError):
                     lower_scene(descriptor)
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "broken.toml"
-            path.write_text("nodes = [")
-            with self.assertRaisesRegex(ValueError, "invalid TOML"):
-                load_scene(path)
 
 
 if __name__ == "__main__":

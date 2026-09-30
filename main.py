@@ -8,7 +8,8 @@ import zlib
 from pathlib import Path
 
 from sim.renderer import BatchedRayTracer, RayTracer
-from sim.scene import DEMO_SCENE_PATH, load_scene
+from sim.environments import MazeEnvironments
+from sim.scene import demo_scene
 
 
 def write_png(path: Path, width: int, height: int, pixels: bytes) -> None:
@@ -37,10 +38,11 @@ def main() -> None:
     parser.add_argument("--width", type=int, default=128)
     parser.add_argument("--height", type=int, default=128)
     parser.add_argument("--device", help="tinygrad backend; defaults to its auto-selected device")
-    parser.add_argument("--scene", type=Path, action="append",
-                        help="TOML scene descriptor; repeat for independent batch members (default: sim/scenes/demo.toml)")
-    parser.add_argument("--batch-size", type=int,
-                        help="Positive batch size; inferred from --scene count, otherwise 1. A single scene is repeated.")
+    parser.add_argument("--maze", nargs=2, type=int, metavar=("COLUMNS", "ROWS"),
+                        help="Generate closed mazes with 1m cells instead of the Python demo")
+    parser.add_argument("--seed", type=int, default=0, help="Maze stream seed (default: 0)")
+    parser.add_argument("--wall-height", type=float, default=2.0, help="Maze wall height in metres (default: 2)")
+    parser.add_argument("--batch-size", type=int, default=1, help="Positive independent environment batch size")
     parser.add_argument("--intersection", choices=("auto", "bvh", "tensor"), default="auto",
                         help="Closest-hit implementation: auto uses BVH on Metal, Tensor elsewhere")
     parser.add_argument("--precision", choices=("fp32", "mixed-fp16"), default="fp32",
@@ -59,23 +61,26 @@ def main() -> None:
             parser.error("--viewer requires a METAL device")
         args.device = args.device or "METAL"
 
-    scene_paths = args.scene or []
-    batch_size = args.batch_size if args.batch_size is not None else max(1, len(scene_paths))
+    batch_size = args.batch_size
     if batch_size <= 0:
         parser.error("--batch-size must be positive")
-    if len(scene_paths) > 1 and len(scene_paths) != batch_size:
-        parser.error("multiple --scene flags must match --batch-size")
+    if args.maze and (min(args.maze) <= 0 or not math.isfinite(args.wall_height) or args.wall_height <= 0):
+        parser.error("maze grid dimensions and finite wall height must be positive")
 
-    if batch_size == 1:
-        scene = load_scene(scene_paths[0]) if scene_paths else None
-        renderer = RayTracer(args.width, args.height, scene=scene, device=args.device,
+    if args.maze:
+        environments = MazeEnvironments(seed=args.seed, grid_width=args.maze[0], grid_height=args.maze[1],
+                                        wall_height=args.wall_height, width=args.width, height=args.height,
+                                        device=args.device, intersection=args.intersection, precision=args.precision)
+        batch = environments.next_batch(batch_size)
+        renderer, camera = batch.renderer, batch.cameras
+    elif batch_size == 1:
+        renderer = RayTracer(args.width, args.height, device=args.device,
                              intersection=args.intersection, precision=args.precision)
+        camera = renderer.camera()
     else:
-        paths = scene_paths if len(scene_paths) > 1 else [scene_paths[0] if scene_paths else DEMO_SCENE_PATH] * batch_size
-        scenes = tuple(load_scene(path) for path in paths)
-        renderer = BatchedRayTracer(args.width, args.height, scenes=scenes,
+        renderer = BatchedRayTracer(args.width, args.height, scenes=tuple(demo_scene() for _ in range(batch_size)),
                                    device=args.device, intersection=args.intersection, precision=args.precision)
-    camera = renderer.camera()
+        camera = renderer.camera()
     if args.viewer:
         try:
             from sim.viewer import MetalBatchViewer
@@ -88,15 +93,21 @@ def main() -> None:
                     started = time.perf_counter()
                     angle = frame * interval * 0.35
                     eyes = []
+                    targets = []
                     for member in range(batch_size):
                         phase = angle + 2.0 * math.pi * member / batch_size
                         cosine, sine = math.cos(phase), math.sin(phase)
-                        eyes.append((3.2 * cosine + 4.0 * sine,
-                                     2.2 + 0.2 * math.sin(phase),
-                                     4.0 * cosine - 3.2 * sine))
-                    target = (0.0, 0.6, 0.0)
-                    next_camera = (renderer.camera(eye=eyes[0], target=target) if batch_size == 1
-                                   else renderer.camera(eyes=eyes, targets=[target] * batch_size))
+                        if args.maze:
+                            eye = batch.mazes[member].spawn_eye
+                            eyes.append(eye)
+                            targets.append((eye[0] + cosine, eye[1], eye[2] + sine))
+                        else:
+                            eyes.append((3.2 * cosine + 4.0 * sine,
+                                         2.2 + 0.2 * math.sin(phase),
+                                         4.0 * cosine - 3.2 * sine))
+                            targets.append((0.0, 0.6, 0.0))
+                    next_camera = (renderer.camera(eye=eyes[0], target=targets[0]) if not args.maze and batch_size == 1
+                                   else renderer.camera(eyes=eyes, targets=targets))
                     camera.assign(next_camera).realize()
                     images = renderer.render(camera)
                     viewer.update(images, step=frame)
@@ -118,7 +129,7 @@ def main() -> None:
         renderer.synchronize()
         elapsed = time.perf_counter() - start
         rate = args.frames / elapsed
-        if batch_size == 1:
+        if batch_size == 1 and not args.maze:
             print(f"{renderer.device} | {renderer.intersection} | {renderer.precision} | {args.width}x{args.height} | {len(renderer.scene.triangles)} triangles")
             print(f"{args.frames} frames in {elapsed:.6f} s: {rate:,.1f} FPS, "
                   f"{elapsed * 1000 / args.frames:.4f} ms/frame, "
@@ -134,6 +145,8 @@ def main() -> None:
         print("Warmed-up fixed-camera throughput; synchronized GPU execution, no CPU readback or image encoding.")
     else:
         image = renderer.render(camera)
+        if args.maze and batch_size == 1:
+            image = image[0].contiguous().realize()
         if batch_size > 1:
             image = image.transpose(0, 1).reshape(args.height, batch_size * args.width, 3).contiguous().realize()
         pixels = image.data().tobytes()

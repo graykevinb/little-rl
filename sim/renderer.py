@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from tinygrad import Device, Tensor, TinyJit, dtypes
 
 from sim.bvh import MetalBVH
-from sim.scene import DEMO_SCENE_PATH, TriangleMesh, Vec3, load_scene
+from sim.scene import TriangleMesh, Vec3, demo_scene
 
 
 def _unit(v: Vec3) -> Vec3:
@@ -66,7 +66,7 @@ class RayTracer:
         self.width, self.height = width, height
         self.device = Device.canonicalize(device)
         self.intersection = _intersection_mode(self.device, intersection)
-        self.scene = scene if scene is not None else load_scene(DEMO_SCENE_PATH)
+        self.scene = scene if scene is not None else demo_scene()
         if self.scene.triangles:
             triangles = self.scene.triangles
             vertices = Tensor([(t.v0, t.v1, t.v2) for t in triangles],

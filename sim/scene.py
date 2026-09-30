@@ -1,20 +1,17 @@
-"""Validated TOML scene descriptions lowered to world-space triangles.
+"""Validated Python scene descriptions lowered to world-space triangles.
 
 Transforms apply scale, X/Y/Z Euler rotations in degrees, then translation.
 An outer group/reference material overrides all materials in its subtree.
 """
 
 import math
-import tomllib
 from dataclasses import dataclass
-from pathlib import Path
 import itertools
 
 Vec3 = tuple[float, float, float]
 _Matrix = tuple[tuple[float, float, float, float], ...]
 _Identity: _Matrix = ((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0),
                       (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0))
-DEMO_SCENE_PATH = Path(__file__).with_name("scenes") / "demo.toml"
 
 
 @dataclass(frozen=True)
@@ -343,11 +340,35 @@ def lower_scene(descriptor: dict) -> TriangleMesh:
     return TriangleMesh(tuple(triangles))
 
 
-def load_scene(path: str | Path) -> TriangleMesh:
-    """Read a TOML descriptor and lower it, reporting TOML errors as ValueError."""
-    with open(path, "rb") as source:
-        try:
-            descriptor = tomllib.load(source)
-        except tomllib.TOMLDecodeError as exc:
-            raise ValueError(f"{path}: invalid TOML: {exc}") from exc
-    return lower_scene(descriptor)
+def demo_scene() -> TriangleMesh:
+    """Construct the three-sphere demo and checker ground in memory."""
+    return lower_scene({
+        "materials": {
+            "red": {"color": [0.9, 0.22, 0.12]},
+            "blue": {"color": [0.12, 0.45, 0.9]},
+            "green": {"color": [0.25, 0.85, 0.3]},
+            "ground": {"color": [0.65, 0.65, 0.65],
+                       "checker_color": [0.35, 0.35, 0.35], "checker_scale": 1.0},
+        },
+        "objects": {
+            "unit_sphere": {"type": "sphere", "radius": 1.0, "segments": 16, "rings": 8},
+            "three_spheres": {
+                "type": "group",
+                "children": [
+                    {"object": "unit_sphere", "material": "red",
+                     "translate": [-1.1, 0.65, 0.0], "scale": [0.65, 0.65, 0.65]},
+                    {"object": "unit_sphere", "material": "blue",
+                     "translate": [0.6, 0.85, -0.5], "scale": [0.85, 0.85, 0.85]},
+                    {"object": "unit_sphere", "material": "green",
+                     "translate": [1.5, 0.4, 1.0], "scale": [0.4, 0.4, 0.4]},
+                ],
+            },
+        },
+        "nodes": [
+            {"object": "three_spheres"},
+            {"type": "quad", "material": "ground", "vertices": [
+                [-1000.0, 0.0, -1000.0], [-1000.0, 0.0, 1000.0],
+                [1000.0, 0.0, 1000.0], [1000.0, 0.0, -1000.0],
+            ]},
+        ],
+    })
