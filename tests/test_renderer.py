@@ -60,6 +60,41 @@ class RayTracerTests(unittest.TestCase):
         self.assertEqual(renderer.render(away).data().tobytes(), bytes((74, 102, 150)))
         self.assertEqual(renderer.render(toward).data().tobytes(), bytes((96, 0, 0)))
 
+    @unittest.skipUnless(Device.DEFAULT.split(":")[0] == "METAL", "Requires Metal")
+    def test_queued_replay_rebinds_camera_and_preserves_saved_frames(self):
+        renderer = RayTracer(1, 1, scene=TriangleMesh((self.triangle(1.0, (1.0, 0.0, 0.0)),)))
+        toward = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 0.0))
+        away = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 4.0))
+        for _ in range(4):
+            renderer.render(toward)
+        # Cross the queue capacity without readback, then change bindings while
+        # queued work may still use the old ICB. Save each view before reuse.
+        for _ in range(1050):
+            renderer.render(toward)
+        red = renderer.render(toward).clone().realize()
+        for _ in range(32):
+            renderer.render(away)
+        sky = renderer.render(away).clone().realize()
+        for _ in range(32):
+            renderer.render(toward)
+        renderer.synchronize()
+        self.assertEqual(red.data().tobytes(), bytes((96, 0, 0)))
+        self.assertEqual(sky.data().tobytes(), bytes((74, 102, 150)))
+        self.assertEqual(renderer.render(toward).data().tobytes(), bytes((96, 0, 0)))
+
+    @unittest.skipUnless(Device.DEFAULT.split(":")[0] == "METAL", "Requires Metal")
+    def test_queued_replay_reads_updated_camera_buffer(self):
+        renderer = RayTracer(1, 1, scene=TriangleMesh((self.triangle(1.0, (1.0, 0.0, 0.0)),)))
+        toward = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 0.0))
+        away = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 4.0))
+        camera = toward.clone().realize()
+        for _ in range(32):
+            renderer.render(camera)
+        camera.assign(away).realize()
+        self.assertEqual(renderer.render(camera).data().tobytes(), bytes((74, 102, 150)))
+        camera.assign(toward).realize()
+        self.assertEqual(renderer.render(camera).data().tobytes(), bytes((96, 0, 0)))
+
     def test_rectangular_image_preserves_pixel_order_across_ray_tiles(self):
         width, height = 35, 31
         offscreen = Triangle((100.0, 100.0, 0.0), (101.0, 100.0, 0.0), (100.0, 101.0, 0.0), (1.0, 0.0, 0.0))

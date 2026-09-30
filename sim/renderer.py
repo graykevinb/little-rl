@@ -94,7 +94,13 @@ class RayTracer:
         """Render an orthonormal camera produced by camera(), without a CPU copy."""
         if camera.shape != (4, 3) or camera.dtype != dtypes.float32 or camera.device != self.device:
             raise ValueError(f"Camera must be float32 (4, 3) on {self.device}")
-        return self._render(camera)
+        image = self._render(camera)
+        if self.intersection == "bvh" and self._render.cnt == 2:
+            # Install only on this renderer's captured graphs, not the global backend.
+            from sim.metal_replay import _enable_queued_replay
+
+            _enable_queued_replay(self._render)
+        return image
 
     def synchronize(self) -> None:
         Device[self.device].synchronize()
