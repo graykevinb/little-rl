@@ -77,7 +77,8 @@ def result_digest(result: dict) -> dict:
     digest["capture_evidence"] = {key: value for key, value in capture.items()
                                   if key not in ("warmup_batches", "measured_batches", "diagnostic_batches")}
     gpu = result.get("gpu_utilization", {})
-    digest["gpu_utilization"] = {key: value for key, value in gpu.items() if key != "samples"}
+    digest["gpu_utilization"] = {key: value for key, value in gpu.items()
+                                 if key not in ("samples", "runs", "paired_differences")}
     return digest
 
 

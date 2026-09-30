@@ -21,11 +21,14 @@
 - Manual training CLI waited while the same global lock was held, then trained two minimal CPU episode batches and saved periodic plus final weights.
 - Real Luna session and explicit same-session continuation passed.
 - Execution-guard smoke blocked an actual requested `bash` tool call before command execution.
+- Real Luna ingestion accepted a 256-byte result digest from a 4,100,354-byte synthetic raw-data fixture; nested GPU samples remain in artifacts, not role prompts.
+- Isolated CLI `prepare` → `status` → `stop` passed without starting models or GPU work; its temporary branch and worktree were removed.
 
 ## Negative findings retained
 
 - [Collision guard rejected a healthy episode count](findings/setup-collision-guard.md): corrected metric units, not training behavior.
 - [Exec changed process identity and stalled orphan recovery](findings/setup-orphan-recovery.md): replaced command-name identity with stable kernel birth identity and added an exec-transition regression.
+- [Nested GPU samples inflated observer prompts](findings/setup-bounded-ingestion.md): excluded raw per-run samples and retained aggregate statistics plus artifact references.
 
 ## Not yet measured
 
