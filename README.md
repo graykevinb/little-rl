@@ -1,6 +1,6 @@
 # rl-robot
 
-Triangle ray tracing expressed entirely with ordinary tinygrad **Tensor operations** and **TinyJit**. Default output is **128×128 RGB8**. Uses tinygrad's selected backend; exercised on Metal and CPU. There are no handwritten Metal/C kernels or custom UOps.
+Triangle ray tracing with tinygrad **Tensor operations** and **TinyJit**, accelerated on Metal by a custom **BVH closest-hit query**. Default output is **128×128 RGB8**. Ray generation and shading remain Tensor code; only traversal and triangle intersection use handwritten Metal, wrapped as a custom PROGRAM UOp. No Metal ray tracing API is used. Other backends use the Tensor intersection path.
 
 ## Run
 
@@ -13,10 +13,13 @@ uv run main.py --benchmark --frames 10000
 uv run main.py --scene my_scene.toml --benchmark
 uv run main.py --width 256 --height 128 --device METAL
 uv run main.py --device CPU
+uv run main.py --intersection bvh --benchmark
+BEAM=2 JITBEAM=2 uv run main.py --intersection bvh --benchmark
+JIT=2 BEAM=2 JITBEAM=2 uv run main.py --intersection tensor --benchmark
 uv run python -m unittest discover -s tests -v
 ```
 
-The benchmark excludes descriptor loading, triangulation, scene upload/precomputation, camera setup, ray precomputation, compilation, JIT capture, CPU readback, and PNG encoding. It synchronizes the device before and after the timed loop and reports FPS, amortized milliseconds/frame, and megapixels/second. It repeatedly renders a fixed camera: rendering throughput, not end-to-end observation latency or a varying-camera workload.
+The benchmark excludes descriptor loading, triangulation, BVH construction, scene upload/precomputation, camera setup, ray precomputation, compilation, JIT capture, CPU readback, and PNG encoding. It synchronizes the device before and after the timed loop and reports FPS, amortized milliseconds/frame, and megapixels/second. It repeatedly renders a fixed camera: rendering throughput, not end-to-end observation latency or a varying-camera workload.
 
 ## Human-readable scenes
 
@@ -104,19 +107,35 @@ pixels = image.data().tobytes()  # explicit synchronized CPU readback
 
 `camera()` creates a realized float32 `(4, 3)` tensor containing eye/right/up/forward. Camera values are dynamic JIT inputs: new cameras do not require rebuilding the renderer. Scene geometry, resolution, and FOV are fixed at construction. `render()` enqueues device work; use `synchronize()` when timing completion.
 
+`RayTracer(..., intersection="auto")` selects `"bvh"` on Metal and `"tensor"` elsewhere. Select `"tensor"` explicitly to use the brute-force reference implementation. `"bvh"` requires Metal. The CLI exposes the same choice via `--intersection`.
+
 **Output lifetime:** TinyJit reuses output storage on replay. Consume each frame before the next render, or use `image.clone().realize()` to keep an independent frame. A renderer instance is not reentrant.
 
 ## Rendering / performance
 
 - One normalized primary ray per pixel, two-sided Möller–Trumbore triangle intersections, nearest-hit selection, and a sky gradient. Ray interval is `(1e-4, 1e6)` world units.
-- Brute-force ray/triangle intersections are broadcast in tiles of at most 1,024 rays, followed by nearest-distance/index reductions. Pairwise intermediates scale with tile rays × scene triangles, rather than full image pixels × triangles. Total intersection work remains linear in triangle count per pixel; there is no BVH.
-- Intersection, nearest-hit selection, barycentric normal interpolation, material lookup, checker evaluation, shading, and RGB8 conversion all use standard Tensor operations. Tinygrad generates the backend kernels and TinyJit replays them. Geometry and pixel rays are precomputed once, with no per-frame host image copies or scene uploads.
+- `sim/bvh.py` builds a static median-split BVH on the CPU: four-triangle leaves, depth-first node layout, and escape indices for stackless traversal. One Metal thread traces one ray, pruning AABBs against the closest distance. Original triangle IDs are retained for Tensor material/normal lookup; exactly equal distances prefer the lowest original ID.
+- The closest-hit operation returns float32 distance/u/v and int32 triangle ID (`-1` on miss). It is exposed through `Tensor.custom_kernel()` and a custom PROGRAM UOp; traversal is handwritten Metal, not a portable algorithm expressed in UOps. All resources are ordinary tinygrad buffers. Ray generation, barycentric normal interpolation, material lookup, checker evaluation, shading, and RGB8 conversion remain standard Tensor operations.
+- Geometry, BVH buffers, and pixel rays are precomputed once. The ray origin is copied into a dedicated 12-byte GPU buffer before the hit query: leaving it as a camera-buffer view produced stale-origin results during JIT replay in this tinygrad version. No per-frame CPU readback or scene upload is needed.
+- The Tensor reference path broadcasts intersections in tiles of at most 1,024 rays, followed by nearest-distance/index reductions. Its work remains linear in scene triangle count per pixel. The BVH path traces the full ray buffer without allocating ray × triangle candidate tensors.
 - Ambient plus directional diffuse lighting. Spheres interpolate vertex normals; boxes/quads use flat face normals. RGB is linearly quantized, without gamma correction.
 - No secondary rays, shadows, reflections, antialiasing, external mesh import, or batching. Camera input and device-resident output remain separate from CLI/image I/O for future batching.
-- `tinygrad==0.14.0` is pinned for reproducibility. No backend-specific compiler, raw source, custom PROGRAM, or custom UOp integration is used. The old `sim/bvh.py` and `sim/triangle_kernel.py` modules have been removed.
+- `tinygrad==0.14.0` is pinned for reproducibility. The custom PROGRAM integration uses internal, version-sensitive compiler and UOp interfaces. The hit query is not differentiable. BVH geometry is static; changing geometry requires constructing a new renderer.
 
 ### Observed benchmark
 
-The development Mac's Metal backend rendered 1,000 warmed-up 128×128 frames of the **674-triangle** demo in **14.387883 s**: **69.5 FPS**, **14.3879 ms/frame**, **1.14 Mpixels/s**. This native Tensor baseline is substantially slower than the previous handwritten BVH kernel. Further optimization is deferred pending profiling; no custom UOps have been introduced. Fixed-camera throughput on this machine, not a portable performance guarantee.
+Measured on the development Mac with the **674-triangle** demo at **128×128**, 1,000 warmed-up frames, excluding readback and encoding:
 
-Verification includes geometry/render regressions (including rectangular ray-tile ordering) and an independent brute-force comparison: a composed quad/box/sphere scene's 1,280 pixels matched exactly on both Metal and CPU.
+| BVH execution | Elapsed | FPS | ms/frame |
+| --- | ---: | ---: | ---: |
+| Default CLI | 0.622407 s | 1,606.7 | 0.6224 |
+| `BEAM=2 JITBEAM=2` CLI | 0.613863 s | 1,629.0 | 0.6139 |
+| Tuned smoke, with output checked before/after timed replay | 0.695020 s | 1,438.8 | 0.6950 |
+
+The tuned BVH capture used one JIT graph group and preserved the rendered image across 1,000 timed replays. The earlier untuned Tensor baseline was **69.5 FPS / 14.3879 ms/frame**. These are fixed-camera measurements on this machine, not portable performance guarantees.
+
+Verification: **26 regression tests** passed, including closest-hit distance/ID/barycentrics against an independent scalar reference, traversal-order-independent equal-distance ties, parallel rays, back faces, empty scenes, rectangular images, and moving cameras after JIT capture. A tuned full-demo smoke matched brute-force Tensor CPU output exactly for two camera views and stayed byte-identical across repeated frames for three views.
+
+**Numerical boundary caveat:** the third smoke view had 43 CPU/BVH checker-edge pixel differences. Hit IDs matched and distances/barycentrics agreed within float32 rounding; positions lay within float32 rounding of integer checker coordinates. A one-ULP distance difference can change `floor()` and therefore select the other checker color. No checker snapping or extra tolerance was added to rendering.
+
+The previously observed black-output failure in the tuned full-image **Tensor Metal graph** path has not been fixed globally. Use `JIT=2` (no graph batching) when benchmarking that reference path on this machine. The new BVH graph path was separately validated with `BEAM=2 JITBEAM=2`, including moving cameras and image readback.

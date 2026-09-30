@@ -1,6 +1,8 @@
 import math
 import unittest
 
+from tinygrad import Device
+
 from sim.renderer import RayTracer
 from sim.scene import Triangle, TriangleMesh, lower_scene
 
@@ -74,6 +76,28 @@ class RayTracerTests(unittest.TestCase):
                 expected.extend(int(c*255 + 0.5) for c in (0.18 + 0.22*sky, 0.25 + 0.30*sky, 0.38 + 0.42*sky))
         self.assertEqual(len(actual), len(expected))
         self.assertLessEqual(max(abs(a-b) for a, b in zip(actual, expected)), 1)
+
+    @unittest.skipUnless(Device.DEFAULT.split(":")[0] == "METAL", "Requires Metal")
+    def test_bvh_and_tensor_frames_match_after_jit_capture(self):
+        scene = lower_scene({
+            "materials": {"red": {"color": [0.9, 0.2, 0.1]},
+                          "ground": {"color": [0.6, 0.6, 0.6], "checker_color": [0.3, 0.3, 0.3]}},
+            "nodes": [{"type": "sphere", "center": [-0.7, 1, 0], "radius": 0.8, "segments": 8, "rings": 4, "material": "red"},
+                      {"type": "box", "center": [1, 0.7, -0.5], "size": [1, 1.4, 1], "material": "red"},
+                      {"type": "quad", "vertices": [[-10, 0, -10], [-10, 0, 10], [10, 0, 10], [10, 0, -10]],
+                       "material": "ground"}],
+        })
+        renderers = [RayTracer(35, 31, scene=scene, intersection=mode) for mode in ("bvh", "tensor")]
+        for eye, target in (((3.2, 2.2, 4), (0, 0.6, 0)), ((-2, 1.5, 3), (0, 0.6, 0)), ((0, 1, 3), (0, 1, 4))):
+            frames = []
+            for renderer in renderers:
+                camera = renderer.camera(eye, target)
+                first = renderer.render(camera).data().tobytes()
+                for _ in range(3):
+                    replay = renderer.render(camera).data().tobytes()
+                    self.assertLessEqual(max(abs(a-b) for a, b in zip(first, replay)), 1)
+                frames.append(replay)
+            self.assertLessEqual(max(abs(a-b) for a, b in zip(*frames)), 1)
 
 
 if __name__ == "__main__":

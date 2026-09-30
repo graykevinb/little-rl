@@ -1,9 +1,10 @@
-"""Triangle ray tracing expressed entirely with tinygrad Tensor operations."""
+"""Tensor ray generation and shading, with selectable BVH or Tensor intersections."""
 
 import math
 
 from tinygrad import Device, Tensor, TinyJit, dtypes
 
+from sim.bvh import MetalBVH
 from sim.scene import DEMO_SCENE_PATH, TriangleMesh, Vec3, load_scene
 
 
@@ -25,7 +26,7 @@ def _cross_tensor(a: Tensor, b: Tensor) -> Tensor:
 
 
 class RayTracer:
-    """JIT-replayed, two-sided triangle intersections using ordinary Tensor ops.
+    """JIT-replayed triangle renderer; only the Metal BVH hit query is custom.
 
     Scene/resolution/FOV are fixed at construction; camera is a dynamic GPU input.
     render() returns a realized (height, width, 3) uint8 device tensor. JIT replay
@@ -35,11 +36,17 @@ class RayTracer:
 
     def __init__(self, width: int = 128, height: int = 128,
                  scene: TriangleMesh | None = None,
-                 fov_degrees: float = 60.0, device: str | None = None):
+                 fov_degrees: float = 60.0, device: str | None = None, intersection: str = "auto"):
         if width <= 0 or height <= 0 or not 0 < fov_degrees < 180:
             raise ValueError("Positive dimensions and 0 < FOV < 180 are required")
         self.width, self.height = width, height
         self.device = Device.canonicalize(device)
+        if intersection not in ("auto", "tensor", "bvh"):
+            raise ValueError("intersection must be auto, tensor, or bvh")
+        metal = self.device.split(":")[0] == "METAL"
+        self.intersection = ("bvh" if metal else "tensor") if intersection == "auto" else intersection
+        if self.intersection == "bvh" and not metal:
+            raise ValueError("BVH intersections require METAL; use tensor on other backends")
         self.scene = scene if scene is not None else load_scene(DEMO_SCENE_PATH)
         if self.scene.triangles:
             triangles = self.scene.triangles
@@ -60,6 +67,7 @@ class RayTracer:
             self.checker_colors = Tensor([t.checker_color or t.color for t in triangles],
                                          device=self.device, dtype=dtypes.float32).realize()
             self.checker_scale = Tensor([t.checker_scale for t in triangles], device=self.device, dtype=dtypes.float32).realize()
+        self.bvh = MetalBVH(self.scene, self.device) if self.intersection == "bvh" else None
 
         # Pixel-center pinhole rays. Normalize once, not on every frame.
         scale = math.tan(math.radians(fov_degrees) / 2)
@@ -93,17 +101,22 @@ class RayTracer:
 
     def _trace(self, camera: Tensor) -> Tensor:
         rays = self.rays.reshape(-1, 3)
-        # Bound pairwise intermediates by ray tile size, not full image size.
-        tiles = [self._trace_rays(rays[start:start+1024], camera) for start in range(0, self.width*self.height, 1024)]
-        rgb = Tensor.cat(*tiles, dim=0).reshape(self.height, self.width, 3)
-        return (rgb.clip(0, 1) * 255 + 0.5).cast(dtypes.uint8).contiguous().realize()
+        if self.bvh is not None:
+            direction = (rays.unsqueeze(-1) * camera[1:4].unsqueeze(0)).sum(axis=1)
+            hits = self.bvh.intersect(camera[0], direction) if self.scene.triangles else None
+            rgb = self._shade(direction, camera[0], hits)
+        else:
+            # Reference path: bound pairwise intermediates by ray tile size.
+            tiles = [self._trace_rays(rays[start:start+1024], camera) for start in range(0, self.width*self.height, 1024)]
+            rgb = Tensor.cat(*tiles, dim=0)
+        return (rgb.reshape(self.height, self.width, 3).clip(0, 1) * 255 + 0.5).cast(dtypes.uint8).contiguous().realize()
 
     def _trace_rays(self, rays: Tensor, camera: Tensor) -> Tensor:
         direction = (rays.unsqueeze(-1) * camera[1:4].unsqueeze(0)).sum(axis=1)
-        sky = (direction[:, 1] * 0.5 + 0.5).clip(0, 1)
-        background = Tensor.stack(0.18 + 0.22*sky, 0.25 + 0.30*sky, 0.38 + 0.42*sky, dim=-1)
-        if not self.scene.triangles:
-            return background
+        hits = self._tensor_hits(direction, camera[0]) if self.scene.triangles else None
+        return self._shade(direction, camera[0], hits)
+
+    def _tensor_hits(self, direction: Tensor, origin: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
 
         # Broadcast (rays, 1, 3) against (1, triangles, 3).
         # Two-sided Möller–Trumbore; parallel rays use a safe denominator.
@@ -111,7 +124,7 @@ class RayTracer:
         determinant = (self.e1.unsqueeze(0) * p).sum(axis=-1)
         nonparallel = determinant.abs() > self.det_epsilon.unsqueeze(0)
         inverse = nonparallel.where(determinant, 1.0).reciprocal()
-        s = camera[0].unsqueeze(0) - self.v0
+        s = origin.unsqueeze(0) - self.v0
         u = (s.unsqueeze(0) * p).sum(axis=-1) * inverse
         q = _cross_tensor(s, self.e1)
         v = (direction.unsqueeze(1) * q.unsqueeze(0)).sum(axis=-1) * inverse
@@ -124,15 +137,25 @@ class RayTracer:
         selection = index.unsqueeze(1)
         hit_u = u.gather(1, selection).squeeze(1)
         hit_v = v.gather(1, selection).squeeze(1)
+        return nearest, (nearest < 1e6).where(index, -1), hit_u, hit_v
+
+    def _shade(self, direction: Tensor, origin: Tensor, hits: tuple[Tensor, Tensor, Tensor, Tensor] | None) -> Tensor:
+        sky = (direction[:, 1] * 0.5 + 0.5).clip(0, 1)
+        background = Tensor.stack(0.18 + 0.22*sky, 0.25 + 0.30*sky, 0.38 + 0.42*sky, dim=-1)
+        if hits is None:
+            return background
+        nearest, triangle_id, hit_u, hit_v = hits
+        # A miss is -1; only gather an in-range triangle before applying the mask.
+        index = triangle_id.maximum(0)
 
         normals = self.normals[index]
         normal = (normals[:, 0] * (1 - hit_u - hit_v).unsqueeze(1)
                   + normals[:, 1] * hit_u.unsqueeze(1) + normals[:, 2] * hit_v.unsqueeze(1))
         normal = normal * normal.square().sum(axis=-1, keepdim=True).maximum(1e-20).rsqrt()
         diffuse = (-0.4364357805*normal[:, 0] + 0.8728715609*normal[:, 1] + 0.2182178902*normal[:, 2]).clip(0, 1)
-        position = camera[0].unsqueeze(0) + direction * nearest.unsqueeze(1)
+        position = origin.unsqueeze(0) + direction * nearest.unsqueeze(1)
         scale = self.checker_scale[index]
         checker = ((position[:, 0]/scale).floor() + (position[:, 2]/scale).floor()) % 2 != 0
         color = checker.unsqueeze(1).where(self.checker_colors[index], self.colors[index])
         rgb = color * (0.2 + 0.8*diffuse).unsqueeze(1)
-        return (nearest < 1e6).unsqueeze(1).where(rgb, background)
+        return (triangle_id >= 0).unsqueeze(1).where(rgb, background)

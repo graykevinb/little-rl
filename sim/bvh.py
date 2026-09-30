@@ -1,0 +1,186 @@
+"""Static CPU-built BVH and a closest-hit-only Metal operation for tinygrad.
+
+The handwritten shader is wrapped in a custom PROGRAM UOp, not an implementation
+of traversal in portable UOps. Rays, shading and image conversion remain Tensor
+operations. No Metal ray tracing API or acceleration-structure resources are used.
+"""
+
+import math
+from dataclasses import dataclass
+
+from tinygrad import Device, Tensor, UOp, dtypes
+from tinygrad.uop.ops import KernelInfo, Ops, ProgramInfo
+
+from sim.scene import TriangleMesh
+
+
+@dataclass(frozen=True)
+class PackedBVH:
+    geometry: tuple[tuple[float, ...], ...]  # Original order: v0, e1, e2, determinant epsilon.
+    bounds: tuple[tuple[float, ...], ...]  # Node min.xyz, max.xyz.
+    nodes: tuple[tuple[int, int, int], ...]  # Escape index, first leaf ID, count (zero = branch).
+    triangle_ids: tuple[int, ...]  # Leaf order -> original scene triangle ID.
+
+
+def build_bvh(mesh: TriangleMesh) -> PackedBVH:
+    """Median centroid split, four-triangle leaves, preorder escape indices."""
+    geometry, triangle_bounds, centers = [], [], []
+    for triangle in mesh.triangles:
+        vertices = (triangle.v0, triangle.v1, triangle.v2)
+        if not all(math.isfinite(x) for v in vertices for x in v):
+            raise ValueError("BVH triangles must have finite coordinates")
+        e1 = tuple(b-a for a, b in zip(triangle.v0, triangle.v1))
+        e2 = tuple(b-a for a, b in zip(triangle.v0, triangle.v2))
+        cross = (e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0])
+        area = math.hypot(*cross)
+        if not math.isfinite(area) or area == 0:
+            raise ValueError("BVH triangles must be nondegenerate")
+        geometry.append((*triangle.v0, *e1, *e2, area*1e-8))
+        lo = tuple(min(v[axis] for v in vertices) for axis in range(3))
+        hi = tuple(max(v[axis] for v in vertices) for axis in range(3))
+        triangle_bounds.append((lo, hi))
+        centers.append(tuple(sum(v[axis] for v in vertices)/3 for axis in range(3)))
+
+    bounds, nodes, triangle_ids = [], [], []
+
+    def visit(indices):
+        index = len(nodes)
+        lo = tuple(min(triangle_bounds[i][0][axis] for i in indices) for axis in range(3))
+        hi = tuple(max(triangle_bounds[i][1][axis] for i in indices) for axis in range(3))
+        # Includes planar bounds and the intersection's barycentric edge tolerance.
+        pad = tuple(1e-5*max(1.0, abs(lo[i]), abs(hi[i]), hi[i]-lo[i]) for i in range(3))
+        bounds.append(tuple(lo[i]-pad[i] for i in range(3)) + tuple(hi[i]+pad[i] for i in range(3)))
+        nodes.append((0, 0, 0))
+        if len(indices) <= 4:
+            first = len(triangle_ids)
+            triangle_ids.extend(indices)
+            nodes[index] = (len(nodes), first, len(indices))
+        else:
+            spans = [max(centers[i][axis] for i in indices)-min(centers[i][axis] for i in indices) for axis in range(3)]
+            axis = max(range(3), key=spans.__getitem__)
+            indices.sort(key=lambda i: centers[i][axis])
+            middle = len(indices)//2
+            visit(indices[:middle])
+            visit(indices[middle:])
+            nodes[index] = (len(nodes), 0, 0)
+
+    if mesh.triangles:
+        visit(list(range(len(mesh.triangles))))
+    return PackedBVH(tuple(geometry), tuple(bounds), tuple(nodes), tuple(triangle_ids))
+
+
+_SOURCE = r"""
+#include <metal_stdlib>
+using namespace metal;
+
+static inline float3 load3(device const float *p) { return float3(p[0], p[1], p[2]); }
+static inline bool box_hit(device const float *box, float3 origin, float3 direction, float3 inverse, float nearest) {
+    float low=0.0001f, high=nearest;
+    for (int axis=0; axis<3; ++axis) {
+        if (direction[axis]==0.0f) {
+            if (origin[axis]<box[axis] || origin[axis]>box[axis+3]) return false;
+        } else {
+            float a=(box[axis]-origin[axis])*inverse[axis], b=(box[axis+3]-origin[axis])*inverse[axis];
+            low=fmax(low,fmin(a,b)); high=fmin(high,fmax(a,b));
+            if (high<low) return false;
+        }
+    }
+    return true;
+}
+
+kernel void bvh_closest_hit(device float *hits [[buffer(0)]], device int *hit_ids [[buffer(1)]],
+ device const float *origin_data [[buffer(2)]], device const float *directions [[buffer(3)]],
+ device const float *geometry [[buffer(4)]], device const float *bounds [[buffer(5)]],
+ device const int *nodes [[buffer(6)]], device const int *triangle_ids [[buffer(7)]],
+ uint ray_index [[thread_position_in_grid]]) {
+    if (ray_index>=RAY_COUNT) return;
+    float3 origin=load3(origin_data), direction=load3(directions+ray_index*3);
+    float3 inverse=float3(direction.x==0.0f ? 0.0f : 1.0f/direction.x,
+                          direction.y==0.0f ? 0.0f : 1.0f/direction.y,
+                          direction.z==0.0f ? 0.0f : 1.0f/direction.z);
+    float nearest=1000000.0f, hit_u=0.0f, hit_v=0.0f;
+    int hit_id=-1, node=0;
+    while (node<NODE_COUNT) {
+        int escape=nodes[node*3], first=nodes[node*3+1], count=nodes[node*3+2];
+        if (!box_hit(bounds+node*6,origin,direction,inverse,nearest)) { node=escape; continue; }
+        if (count==0) { ++node; continue; }
+        for (int offset=first; offset<first+count; ++offset) {
+            int id=triangle_ids[offset];
+            device const float *triangle=geometry+id*10;
+            float3 e1=load3(triangle+3), e2=load3(triangle+6);
+            float3 p=cross(direction,e2);
+            float determinant=dot(e1,p);
+            if (fabs(determinant)<=triangle[9]) continue;
+            float inverse_det=1.0f/determinant;
+            float3 s=origin-load3(triangle);
+            float u=dot(s,p)*inverse_det;
+            if (u < -0.000001f) continue;
+            float3 q=cross(s,e1);
+            float v=dot(direction,q)*inverse_det;
+            if (v < -0.000001f || u+v > 1.000001f) continue;
+            float t=dot(e2,q)*inverse_det;
+            // Match Tensor argmin ties: original scene order, not BVH leaf order.
+            if (t>0.0001f && (t<nearest || (t==nearest && id<hit_id))) {
+                nearest=t; hit_id=id; hit_u=u; hit_v=v;
+            }
+        }
+        node=escape;
+    }
+    hits[ray_index*3]=nearest;
+    hits[ray_index*3+1]=hit_u;
+    hits[ray_index*3+2]=hit_v;
+    hit_ids[ray_index]=hit_id;
+}
+"""
+
+
+class MetalBVH:
+    """Closest-hit query: distance, original triangle ID (-1 on miss), u, v.
+
+    Origin is shared float32 (3,), directions are contiguous float32 (rays, 3).
+    Outputs stay on-device and are not differentiable. Geometry is static.
+    """
+
+    def __init__(self, mesh: TriangleMesh, device: str):
+        self.device = Device.canonicalize(device)
+        if self.device.split(":")[0] != "METAL":
+            raise ValueError("MetalBVH requires the METAL backend")
+        packed = build_bvh(mesh)
+        self.node_count = len(packed.nodes)
+        # Empty scenes still get valid input buffers; node_count=0 skips traversal.
+        self.geometry = Tensor(packed.geometry or ((0.0,)*10,), device=self.device, dtype=dtypes.float32).realize()
+        self.bounds = Tensor(packed.bounds or ((0.0,)*6,), device=self.device, dtype=dtypes.float32).realize()
+        self.nodes = Tensor(packed.nodes or ((0,0,0),), device=self.device, dtype=dtypes.int32).realize()
+        self.triangle_ids = Tensor(packed.triangle_ids or (-1,), device=self.device, dtype=dtypes.int32).realize()
+        self._programs = {}
+
+    def _program(self, ray_count: int):
+        if ray_count in self._programs:
+            return self._programs[ray_count]
+        renderer = Device[self.device].renderer
+        source = f"#define RAY_COUNT {ray_count}\n#define NODE_COUNT {self.node_count}\n" + _SOURCE
+        binary = renderer.compiler.compile_cached(source)
+        info = ProgramInfo(name="bvh_closest_hit", global_size=((ray_count+63)//64,1,1), local_size=(64,1,1),
+                           globals=tuple(range(8)), outs=(0,1), ins=tuple(range(2,8)), target=renderer.target)
+
+        def program(*parameters: UOp) -> UOp:
+            return UOp(Ops.PROGRAM, arg=info, src=(
+                UOp(Ops.SINK, arg=KernelInfo(name="bvh_closest_hit")), UOp(Ops.LINEAR, src=parameters),
+                UOp(Ops.SOURCE, arg=source), UOp(Ops.BINARY, arg=binary)))
+
+        self._programs[ray_count] = program
+        return program
+
+    def intersect(self, origin: Tensor, directions: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        if origin.shape != (3,) or directions.ndim != 2 or directions.shape[1] != 3 or directions.shape[0] == 0:
+            raise ValueError("Expected origin (3,) and nonempty directions (rays, 3)")
+        if any(t.dtype != dtypes.float32 or t.device != self.device for t in (origin, directions)):
+            raise ValueError(f"Rays must be float32 on {self.device}")
+        # Give the origin its own buffer: a camera slice aliases the input buffer,
+        # and this tinygrad version otherwise replays it with stale camera data.
+        origin, directions = origin.clone(), directions.contiguous()
+        hits = Tensor.empty(directions.shape[0], 3, device=self.device, dtype=dtypes.float32)
+        ids = Tensor.empty(directions.shape[0], device=self.device, dtype=dtypes.int32)
+        hits, ids = hits.custom_kernel(ids, origin, directions, self.geometry, self.bounds, self.nodes,
+                                      self.triangle_ids, fxn=self._program(directions.shape[0]))[:2]
+        return hits[:,0], ids, hits[:,1], hits[:,2]

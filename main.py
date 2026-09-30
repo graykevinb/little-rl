@@ -31,13 +31,15 @@ def main() -> None:
     parser.add_argument("--height", type=int, default=128)
     parser.add_argument("--device", help="tinygrad backend; defaults to its auto-selected device")
     parser.add_argument("--scene", type=Path, help="TOML scene descriptor (default: sim/scenes/demo.toml)")
+    parser.add_argument("--intersection", choices=("auto", "bvh", "tensor"), default="auto",
+                        help="Closest-hit implementation: auto uses BVH on Metal, Tensor elsewhere")
     parser.add_argument("--output", type=Path, default=Path("render.png"), help="Demo PNG path (ignored for benchmarking)")
     args = parser.parse_args()
     if args.width <= 0 or args.height <= 0 or args.frames <= 0 or args.warmup < 3:
         parser.error("dimensions and frames must be positive; warmup must be at least 3")
 
     scene = load_scene(args.scene) if args.scene else None
-    renderer = RayTracer(args.width, args.height, scene=scene, device=args.device)
+    renderer = RayTracer(args.width, args.height, scene=scene, device=args.device, intersection=args.intersection)
     camera = renderer.camera()
     if args.benchmark:
         for _ in range(args.warmup):
@@ -49,7 +51,7 @@ def main() -> None:
         renderer.synchronize()
         elapsed = time.perf_counter() - start
         fps = args.frames / elapsed
-        print(f"{renderer.device} | {args.width}x{args.height} | {len(renderer.scene.triangles)} triangles")
+        print(f"{renderer.device} | {renderer.intersection} | {args.width}x{args.height} | {len(renderer.scene.triangles)} triangles")
         print(f"{args.frames} frames in {elapsed:.6f} s: {fps:,.1f} FPS, "
               f"{elapsed * 1000 / args.frames:.4f} ms/frame, "
               f"{fps * args.width * args.height / 1e6:.2f} Mpixels/s")
