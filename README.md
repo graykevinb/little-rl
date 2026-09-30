@@ -149,8 +149,9 @@ exactly 1×1 m. Walls are zero-thickness, two-sided quads on integer cell edges;
 they do not consume corridor width. Walls default to 2 m high (`--wall-height`).
 There is no ceiling. `horizontal_walls[z][x]` marks the edge from `(x,z)` to
 `(x+1,z)`; `vertical_walls[z][x]` marks `(x,z)` to `(x,z+1)`. `True` means closed.
-These arrays are available to a future dynamics/collision implementation; the
-current API supplies observations, not robot motion, rewards, or a policy.
+`sim.dynamics.MazeDynamics` uploads these arrays for exact GPU cell-transition
+collision checks and exploration rewards. The headless trainer below combines
+this state with rendered observations and a CNN actor-critic.
 
 ```python
 from sim.environments import MazeEnvironments
@@ -194,6 +195,108 @@ successive batches of sizes 4, 4, and 1 with camera updates matched independent
 single-scene renders. Singleton CPU PNG output and mixed-FP16 Metal benchmarking
 were also exercised. The native CLI viewer displayed four rotating maze cameras
 and exited cleanly after the finite smoke run.
+
+### Headless CNN training
+
+```sh
+uv run python -m train.main --maze 8 8 --batch-size 8 --horizon 32 --batches 100 --device METAL
+uv run python -m train.main --maze 4 4 --batch-size 2 --horizon 6 --batches 2 \
+    --device METAL --checkpoint policy.safetensors
+```
+
+Training does not import or create a viewer. The renderer produces **64×64 RGB8**
+device tensors; GPU luminance conversion (`0.299 R + 0.587 G + 0.114 B`) produces
+normalized float32 **`(B,1,64,64)` grayscale** inputs directly for the CNN.
+There is no pixel readback, image encoding, resize, or CPU physics in a rollout.
+The CLI reads six aggregate metrics once per completed batch; optional final
+checkpoint writing also transfers weights.
+
+The initial model has three ReLU convolutions (16/32/32 channels, kernels 8/4/3,
+strides 4/2/1), a 128-unit ReLU layer, four policy logits, and a scalar value head.
+On-policy A2C samples categorical actions on-device. After **all B agents finish
+`--horizon` timesteps**, it recomputes the full rollout, applies one Adam update
+with learning rate `3e-4`, value-loss coefficient `0.5`, and entropy coefficient
+`0.01`, then requests fresh mazes. `--gamma` defaults to `0.99`. Horizon completion
+is a time-limit truncation, not a terminal exit: discounted targets bootstrap from
+the final observation's critic value. Rewards, targets and policy advantages are
+detached from the actor/critic gradient paths as appropriate.
+
+The deliberately discrete motion model stays at cell centres:
+
+| Action | Motion |
+| --- | --- |
+| `0` forward | Attempt one 1 m step along the camera heading |
+| `1` backward | Attempt one 1 m step opposite the heading |
+| `2` turn left | Rotate 90° in place |
+| `3` turn right | Rotate 90° in place |
+
+Headings `0/1/2/3` are `+z/+x/-z/-x`; initial headings face the generated spawn
+passage. Left increments and right decrements heading, matching the renderer's
+`right = cross(forward, up)` frame. This is cell-centre motion, not continuous
+rigid-body physics or a finite-radius robot.
+
+**Collisions use wall-table gathers, not rays.** For each agent, tinygrad gathers
+the exact shared edge in the attempted direction, checks grid bounds, and accepts
+or rejects the move. This is cheaper and exact for this discrete maze model;
+camera rays would miss walls behind the agent and do unnecessary triangle work.
+Position, heading, visited-cell bitmap, collision flags and camera frames are GPU
+tensors. Hot transitions and camera construction use TinyJit with explicit current
+state buffers.
+
+Each transition receives:
+
+- `+1` on the first accepted entry into a cell;
+- `-0.001` every timestep, including turns;
+- `-0.05` additionally for a blocked forward/backward movement.
+
+Blocked movement preserves pose. Revisited cells never pay another bonus. The
+spawn cell starts visited, without a free reward. Visited state resets for each
+new environment batch; fully explored mazes continue until the fixed horizon.
+Rollout buffers preserve observations/actions/rewards before JIT storage is reused.
+
+```python
+from train.main import HeadlessTrainer, TrainingConfig
+
+trainer = HeadlessTrainer(TrainingConfig(
+    seed=42, grid_width=8, grid_height=8, batch_size=8, horizon=32, device="METAL",
+))
+metrics = trainer.train_batch()  # GPU [loss, policy_loss, value_loss, return, collisions, coverage]
+metrics = trainer.train_batch()  # new mazes, same network and optimizer
+trainer.save("policy.safetensors")  # inference weights, not optimizer-resume state
+```
+
+Printed return/collisions are per-agent batch means; coverage includes the spawn
+cell. Throughput includes generation, upload, render warmup/capture, rollout and
+learning, rather than reporting renderer-only FPS. This feedforward CNN is a
+loop-validation baseline; its input has no explicit exploration memory.
+
+### Interpret dashboard
+
+Each training invocation writes `interpret/runs/<id>.csv`
+(`step,loss,reward,steps_per_second`) unless `--no-interpret` is set. `step` is
+the cumulative environment-transition count and is always the chart x-axis.
+`reward` is the printed mean return. `steps_per_second` is transitions/s. The
+CSV is the record even if the dashboard is down.
+
+```sh
+cd interpret/frontend && npm install && npm run build
+uv run python -m interpret.server          # http://127.0.0.1:8765
+uv run python -m train.main --no-interpret # train without a run file
+```
+
+The server reads every CSV in that folder. Click a previous run to plot it. A
+running training process also posts points when the server is up, so the open
+chart follows the live run. `--interpret-url` changes that target.
+
+
+
+Training verification: **61 tests passed**, including CPU/Metal collision and
+reward transitions after capture, detached bootstrapped-return/gradient behavior,
+and two complete headless training batches with Tensor host-readback APIs blocked.
+The Metal CLI completed two 8-agent × 32-step batches on 8×8 mazes; the second
+took 1.580 s (162 transitions/s including reset and learning). A separate smoke
+saved a policy checkpoint and restored it for finite normalized policy inference.
+These are loop/correctness checks, not evidence of learning convergence.
 
 
 ### Metal debug viewer

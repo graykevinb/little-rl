@@ -1,0 +1,283 @@
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { Line } from "react-chartjs-2";
+import {
+  Chart as ChartJS,
+  Decimation,
+  Filler,
+  LinearScale,
+  LineElement,
+  PointElement,
+  Tooltip,
+} from "chart.js";
+import { NavLink, Navigate, Outlet, Route, Routes, useParams } from "react-router-dom";
+
+ChartJS.register(LinearScale, PointElement, LineElement, Tooltip, Filler, Decimation);
+
+const Store = createContext(null);
+
+const METRICS = [
+  { field: "loss", label: "loss", color: "#e0a23a", digits: 5 },
+  { field: "reward", label: "reward", color: "#7dce6a", digits: 3 },
+  { field: "steps_per_second", label: "steps/s", color: "#7eb6d6", digits: 1 },
+];
+
+function format(value, digits) {
+  if (value == null || !Number.isFinite(value)) return "—";
+  return value.toFixed(digits);
+}
+
+function RunStore({ children }) {
+  const [runs, setRuns] = useState([]);
+  const [connected, setConnected] = useState(true);
+  const [tick, setTick] = useState(0);
+  const pending = useRef(new Map());
+
+  useEffect(() => {
+    let stop = false;
+    const load = () => fetch("/api/runs")
+      .then((response) => response.json())
+      .then((data) => { if (!stop) setRuns(data); })
+      .catch(() => { if (!stop) setConnected(false); });
+    load();
+    const source = new EventSource("/api/events");
+    source.onopen = () => setConnected(true);
+    source.onerror = () => setConnected(false);
+    source.addEventListener("point", (event) => {
+      const point = JSON.parse(event.data);
+      const bucket = pending.current.get(point.id) || [];
+      if (!bucket.some((item) => item.step === point.step)) bucket.push(point);
+      if (bucket.length > 8000) bucket.splice(0, bucket.length - 8000);
+      pending.current.set(point.id, bucket);
+      setTick((value) => value + 1);
+      setRuns((current) => current.map((run) => {
+        if (run.id !== point.id) return run;
+        const same = run.latest && run.latest.step === point.step;
+        return {
+          ...run,
+          status: run.status === "finished" ? "finished" : "running",
+          points: same ? run.points : run.points + 1,
+          latest: point,
+        };
+      }));
+    });
+    source.addEventListener("run", () => load());
+    const timer = setInterval(load, 4000);
+    return () => {
+      stop = true;
+      clearInterval(timer);
+      source.close();
+    };
+  }, []);
+
+  const value = useMemo(() => ({
+    runs,
+    connected,
+    tick,
+    pendingFor: (id) => pending.current.get(id) || [],
+  }), [runs, connected, tick]);
+
+  return <Store.Provider value={value}>{children}</Store.Provider>;
+}
+
+function useStore() {
+  return useContext(Store);
+}
+
+function Shell() {
+  const { runs, connected } = useStore();
+  return (
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <h1>interpret</h1>
+          <span>{runs.length} runs</span>
+        </div>
+        <nav className="run-list">
+          {runs.map((run) => (
+            <NavLink key={run.id} to={`/runs/${run.id}`} className={({ isActive }) => `run-link${isActive ? " active" : ""}`}>
+              <i className={`dot ${run.status}`} />
+              <strong>{run.name}</strong>
+              <small>{run.latest ? run.latest.step : 0}</small>
+              <small>{run.status}</small>
+              <small>{run.points} pts</small>
+            </NavLink>
+          ))}
+        </nav>
+      </aside>
+      <main className="main">
+        {connected ? null : <p className="stream-off">Live stream disconnected. Saved runs still load from disk.</p>}
+        <Outlet />
+      </main>
+    </div>
+  );
+}
+
+function IndexGate() {
+  const { runs } = useStore();
+  if (!runs.length) {
+    return (
+      <section className="empty">
+        <h2>No runs yet</h2>
+        <p>
+          Start training. Each run lands in <code>interpret/runs</code> as CSV.
+          Click a run here to plot loss, reward, and steps/s against steps.
+        </p>
+      </section>
+    );
+  }
+  return <Navigate to={`/runs/${runs[0].id}`} replace />;
+}
+
+function RunView() {
+  const { id } = useParams();
+  const { runs, tick, pendingFor } = useStore();
+  const listed = runs.find((item) => item.id === id);
+  const [run, setRun] = useState(null);
+  const [missing, setMissing] = useState(false);
+
+  useEffect(() => {
+    let stop = false;
+    setRun(null);
+    setMissing(false);
+    fetch(`/api/runs/${id}`)
+      .then((response) => {
+        if (!response.ok) throw new Error("missing");
+        return response.json();
+      })
+      .then((data) => { if (!stop) setRun(data); })
+      .catch(() => { if (!stop) setMissing(true); });
+    return () => { stop = true; };
+  }, [id]);
+
+  useEffect(() => {
+    if (!run || run.id !== id) return;
+    const extra = pendingFor(id);
+    if (!extra.length) return;
+    const seen = new Set(run.series.map((point) => point.step));
+    const add = extra.filter((point) => !seen.has(point.step));
+    if (!add.length) return;
+    setRun({
+      ...run,
+      status: "running",
+      series: [...run.series, ...add].sort((a, b) => a.step - b.step),
+    });
+  }, [tick, id, run, pendingFor]);
+
+  useEffect(() => {
+    document.title = run ? `interpret · ${run.name}` : "interpret";
+  }, [run]);
+
+  if (missing) return <section className="empty"><h2>Run not found</h2></section>;
+  if (!run) return <p className="muted">Loading…</p>;
+  const latest = run.series.at(-1);
+  return (
+    <>
+      <header className="top">
+        <div>
+          <h2>{run.name}</h2>
+          <div className="status">{(listed?.status || run.status)} · {run.series.length} points · x = steps</div>
+        </div>
+      </header>
+      <section className="stats">
+        {METRICS.map((metric) => (
+          <article key={metric.field} className="stat">
+            <small style={{ color: metric.color }}>{metric.label}</small>
+            <b>{format(latest?.[metric.field], metric.digits)}</b>
+          </article>
+        ))}
+      </section>
+      <section className="charts">
+        {METRICS.map((metric) => (
+          <MetricChart key={metric.field} metric={metric} series={run.series} />
+        ))}
+      </section>
+    </>
+  );
+}
+
+function MetricChart({ metric, series }) {
+  const data = useMemo(() => ({
+    datasets: [{
+      label: metric.label,
+      data: series.map((point) => ({ x: point.step, y: point[metric.field] })),
+      borderColor: metric.color,
+      borderWidth: 1.6,
+      pointRadius: series.length > 80 ? 0 : 2.5,
+      pointHoverRadius: 4,
+      tension: 0.12,
+      fill: true,
+      backgroundColor: (context) => {
+        const { chart } = context;
+        const area = chart.chartArea;
+        if (!area) return "transparent";
+        const gradient = chart.ctx.createLinearGradient(0, area.top, 0, area.bottom);
+        gradient.addColorStop(0, `${metric.color}66`);
+        gradient.addColorStop(1, `${metric.color}00`);
+        return gradient;
+      },
+    }],
+  }), [metric, series]);
+
+  const options = useMemo(() => ({
+    animation: false,
+    parsing: false,
+    responsive: true,
+    maintainAspectRatio: false,
+    normalized: true,
+    interaction: { mode: "index", intersect: false },
+    plugins: {
+      legend: { display: false },
+      decimation: { enabled: true, algorithm: "lttb", samples: 400 },
+      tooltip: {
+        callbacks: {
+          title: (items) => `step ${items[0]?.parsed.x ?? ""}`,
+          label: (item) => `${metric.label}  ${format(item.parsed.y, metric.digits)}`,
+        },
+      },
+    },
+    scales: {
+      x: {
+        type: "linear",
+        title: { display: true, text: "steps", color: "#8d9786" },
+        ticks: { color: "#8d9786", maxTicksLimit: 8 },
+        grid: { color: "#2a312633" },
+      },
+      y: {
+        ticks: { color: "#8d9786", maxTicksLimit: 6 },
+        grid: { color: "#2a312655" },
+      },
+    },
+  }), [metric]);
+
+  return (
+    <article className="chart-card">
+      <div className="chart-head">
+        <strong style={{ color: metric.color }}>{metric.label}</strong>
+        <small>steps</small>
+      </div>
+      <div className="chart-box">
+        <Line data={data} options={options} />
+      </div>
+    </article>
+  );
+}
+
+export function App() {
+  return (
+    <RunStore>
+      <Routes>
+        <Route element={<Shell />}>
+          <Route index element={<IndexGate />} />
+          <Route path="runs/:id" element={<RunView />} />
+        </Route>
+      </Routes>
+    </RunStore>
+  );
+}
