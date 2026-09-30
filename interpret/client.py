@@ -19,7 +19,7 @@ from pathlib import Path
 
 RUNS_DIR = Path(__file__).resolve().parent / "runs"
 _SLUG = re.compile(r"[^a-z0-9]+")
-_COLUMNS = ("step", "loss", "reward", "steps_per_second")
+_COLUMNS = ("step", "loss", "reward", "steps_per_second", "crashes", "cells_explored")
 
 
 def _slug(name: str) -> str:
@@ -32,12 +32,12 @@ def _fmt(value: float) -> str:
 
 
 class RunLogger:
-    """Append loss, reward, and steps/s against cumulative environment steps.
+    """Append training points. The first three charts use ``step`` as x.
 
-    ``reward`` is the training loop's mean return (sum of per-step rewards over
-    the horizon, averaged across the batch). ``steps_per_second`` is environment
-    transitions per second. ``step`` is the cumulative transition count and is
-    always the chart x-axis.
+    ``reward`` is the mean return. ``steps_per_second`` is transitions per second.
+    ``crashes`` is the episode sum of blocked moves. ``cells_explored`` is the
+    mean number of visited cells per agent; each cell is 1 m², so this is also
+    the explored area. That pair is a separate chart and is not plotted against steps.
     """
 
     def __init__(self, name: str, *, runs_dir: Path | None = None,
@@ -65,24 +65,34 @@ class RunLogger:
         self.lock_path.write_text(str(os.getpid()))
         self._online = self._probe()
 
-    def log(self, step: int, loss: float, reward: float, steps_per_second: float) -> None:
+    def log(self, step: int, loss: float, reward: float, steps_per_second: float,
+            crashes: float, cells_explored: float) -> None:
         """Append one point. Non-finite values are skipped; training is not interrupted."""
         if self._closed:
             raise RuntimeError("run is closed")
         if isinstance(step, bool) or not isinstance(step, int) or step < 0:
             raise ValueError("step must be a non-negative integer")
-        values = (loss, reward, steps_per_second)
+        values = (loss, reward, steps_per_second, crashes, cells_explored)
         if not all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
-            raise TypeError("loss, reward, and steps_per_second must be real numbers")
+            raise TypeError("loss, reward, steps_per_second, crashes, and cells_explored must be real numbers")
         if not all(math.isfinite(value) for value in values):
             return
-        line = f"{step},{_fmt(loss)},{_fmt(reward)},{_fmt(steps_per_second)}\n"
+        line = (
+            f"{step},{_fmt(loss)},{_fmt(reward)},{_fmt(steps_per_second)},"
+            f"{_fmt(crashes)},{_fmt(cells_explored)}\n"
+        )
         with self.path.open("a") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
             handle.write(line)
             handle.flush()
-        point = {"step": step, "loss": float(loss), "reward": float(reward),
-                 "steps_per_second": float(steps_per_second)}
+        point = {
+            "step": step,
+            "loss": float(loss),
+            "reward": float(reward),
+            "steps_per_second": float(steps_per_second),
+            "crashes": float(crashes),
+            "cells_explored": float(cells_explored),
+        }
         self._notify(point)
 
     def close(self) -> None:

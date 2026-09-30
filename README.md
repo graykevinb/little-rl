@@ -199,8 +199,9 @@ and exited cleanly after the finite smoke run.
 ### Headless CNN training
 
 ```sh
-uv run python -m train.main --maze 8 8 --batch-size 8 --horizon 32 --batches 100 --device METAL
-uv run python -m train.main --maze 4 4 --batch-size 2 --horizon 6 --batches 2 \
+uv run python -m train.main --maze 8 8 --batch-size 16 --episode-length 32 --batches 100 \
+    --device METAL --simulator-precision mixed-fp16 --mixed-precision-training --log-every 10
+uv run python -m train.main --maze 4 4 --batch-size 2 --episode-length 6 --batches 2 \
     --device METAL --checkpoint policy.safetensors
 ```
 
@@ -208,18 +209,31 @@ Training does not import or create a viewer. The renderer produces **64×64 RGB8
 device tensors; GPU luminance conversion (`0.299 R + 0.587 G + 0.114 B`) produces
 normalized float32 **`(B,1,64,64)` grayscale** inputs directly for the CNN.
 There is no pixel readback, image encoding, resize, or CPU physics in a rollout.
-The CLI reads six aggregate metrics once per completed batch; optional final
-checkpoint writing also transfers weights.
+The CLI reads six aggregate metrics at episode boundaries, every `--log-every N`
+batches (default 1), and always after the final batch. Checkpoint writing also transfers weights.
 
 The initial model has three ReLU convolutions (16/32/32 channels, kernels 8/4/3,
 strides 4/2/1), a 128-unit ReLU layer, four policy logits, and a scalar value head.
 On-policy A2C samples categorical actions on-device. After **all B agents finish
-`--horizon` timesteps**, it recomputes the full rollout, applies one Adam update
+`--episode-length` timesteps**, it recomputes the full episode, applies one Adam update
 with learning rate `3e-4`, value-loss coefficient `0.5`, and entropy coefficient
-`0.01`, then requests fresh mazes. `--gamma` defaults to `0.99`. Horizon completion
-is a time-limit truncation, not a terminal exit: discounted targets bootstrap from
-the final observation's critic value. Rewards, targets and policy advantages are
-detached from the actor/critic gradient paths as appropriate.
+`0.01`, then requests fresh mazes. `--gamma` defaults to `0.99`. Episode completion
+is terminal: discounted targets have zero continuation value. There is no final
+bootstrap render or critic evaluation. Rewards, targets and policy advantages
+are detached from actor/critic gradient paths as appropriate.
+
+Precision switches are independent; both default to FP32:
+- `--simulator-precision mixed-fp16` uses FP16 shading; geometry/intersections remain FP32.
+- `--mixed-precision-training` uses FP16 CNN compute, FP32 master weights, Adam state,
+  logits, values and losses, with fixed loss scaling of 128.
+
+One TinyJit captures camera construction, rendering, luminance, categorical sampling,
+motion and persistent state commits together. Metal uses the renderer's existing
+fixed-binding queued replay path, without a per-step device wait. Episode storage
+copies remain outside capture to preserve reused outputs. The optimizer update
+is separately captured and replayed across episodes; logging is outside both.
+New maze geometry still requires capture at each episode batch, and replacement
+synchronizes the old renderer before releasing its resources.
 
 The deliberately discrete motion model stays at cell centres:
 
@@ -240,8 +254,8 @@ the exact shared edge in the attempted direction, checks grid bounds, and accept
 or rejects the move. This is cheaper and exact for this discrete maze model;
 camera rays would miss walls behind the agent and do unnecessary triangle work.
 Position, heading, visited-cell bitmap, collision flags and camera frames are GPU
-tensors. Hot transitions and camera construction use TinyJit with explicit current
-state buffers.
+tensors. Standalone dynamics use TinyJit with explicit state buffers; training
+captures the same tensor operations together with rendering and inference.
 
 Each transition receives:
 
@@ -251,14 +265,15 @@ Each transition receives:
 
 Blocked movement preserves pose. Revisited cells never pay another bonus. The
 spawn cell starts visited, without a free reward. Visited state resets for each
-new environment batch; fully explored mazes continue until the fixed horizon.
+new environment batch; fully explored mazes continue until the episode ends.
 Rollout buffers preserve observations/actions/rewards before JIT storage is reused.
 
 ```python
 from train.main import HeadlessTrainer, TrainingConfig
 
 trainer = HeadlessTrainer(TrainingConfig(
-    seed=42, grid_width=8, grid_height=8, batch_size=8, horizon=32, device="METAL",
+    seed=42, grid_width=8, grid_height=8, batch_size=16, episode_length=32, device="METAL",
+    simulator_precision="mixed-fp16", mixed_precision_training=True,
 ))
 metrics = trainer.train_batch()  # GPU [loss, policy_loss, value_loss, return, collisions, coverage]
 metrics = trainer.train_batch()  # new mazes, same network and optimizer
@@ -273,10 +288,13 @@ loop-validation baseline; its input has no explicit exploration memory.
 ### Interpret dashboard
 
 Each training invocation writes `interpret/runs/<id>.csv`
-(`step,loss,reward,steps_per_second`) unless `--no-interpret` is set. `step` is
-the cumulative environment-transition count and is always the chart x-axis.
-`reward` is the printed mean return. `steps_per_second` is transitions/s. The
-CSV is the record even if the dashboard is down.
+(`step,loss,reward,steps_per_second,crashes,cells_explored`) unless
+`--no-interpret` is set. Loss, reward, steps/s, and exploration use cumulative
+steps as x. Exploration is the mean visited cells per episode; each cell is 1 m²,
+so that is also the explored area. `crashes` is the episode sum of blocked moves,
+plotted against cells explored rather than steps. Older CSVs without those two
+columns still open. `reward` is the printed mean return. `steps_per_second` is transitions/s.
+The CSV is the record even if the dashboard is down.
 
 ```sh
 cd interpret/frontend && npm install && npm run build
@@ -290,13 +308,14 @@ chart follows the live run. `--interpret-url` changes that target.
 
 
 
-Training verification: **61 tests passed**, including CPU/Metal collision and
-reward transitions after capture, detached bootstrapped-return/gradient behavior,
-and two complete headless training batches with Tensor host-readback APIs blocked.
-The Metal CLI completed two 8-agent × 32-step batches on 8×8 mazes; the second
-took 1.580 s (162 transitions/s including reset and learning). A separate smoke
-saved a policy checkpoint and restored it for finite normalized policy inference.
-These are loop/correctness checks, not evidence of learning convergence.
+Training verification: **62 tests passed**, including CPU/Metal collision and reward
+transitions, terminal discounted-return/gradient behavior, headless updates with
+Tensor host-readback APIs blocked, and captured mixed-FP16 episode observations,
+rewards, collisions and final state compared to action-by-action reference dynamics.
+The Metal CLI exercised independent precision flags and optimizer replay. A mixed
+16-agent × 32-step run on 8×8 mazes, logging every two batches, measured 851
+transitions/s over its final two batches (1.203 s including reset and learning).
+This is throughput evidence, not a GPU-utilization measurement or convergence claim.
 
 
 ### Metal debug viewer

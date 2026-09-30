@@ -21,18 +21,17 @@ def forbid_readback():
 
 
 class LearnerTests(unittest.TestCase):
-    def test_discounted_returns_include_final_bootstrap_for_every_environment(self):
+    def test_discounted_returns_stop_at_terminal_episode_boundary(self):
         for device in devices():
             with self.subTest(device=device):
                 rewards = Tensor([[1.0, -1.0], [2.0, 3.0], [4.0, 0.0]], device=device)
-                bootstrap = Tensor([8.0, 2.0], device=device)
                 with forbid_readback():
-                    targets = discounted_returns(rewards, bootstrap, 0.5)
-                self.assertEqual(targets.tolist(), [[4.0, 0.75], [6.0, 3.5], [8.0, 1.0]])
-                single_step = discounted_returns(rewards[:1], bootstrap, 0.5)
-                self.assertEqual(single_step.tolist(), [[5.0, 0.0]])
-                undiscounted = discounted_returns(rewards, bootstrap, 1.0)
-                self.assertEqual(undiscounted.tolist(), [[15.0, 4.0], [14.0, 5.0], [12.0, 2.0]])
+                    targets = discounted_returns(rewards, 0.5)
+                self.assertEqual(targets.tolist(), [[3.0, 0.5], [4.0, 3.0], [4.0, 0.0]])
+                single_step = discounted_returns(rewards[:1], 0.5)
+                self.assertEqual(single_step.tolist(), [[1.0, -1.0]])
+                undiscounted = discounted_returns(rewards, 1.0)
+                self.assertEqual(undiscounted.tolist(), [[7.0, 2.0], [6.0, 3.0], [4.0, 0.0]])
 
     def test_sampling_uses_policy_on_device_without_changing_parameters(self):
         for device in devices():
@@ -78,7 +77,7 @@ class LearnerTests(unittest.TestCase):
                 probabilities_before = model(observation)[0].softmax().tolist()[0]
                 policy_before = model.policy.weight.data().tobytes()
                 with forbid_readback():
-                    metrics = learner.update(rollout, actions, rewards, observation)
+                    metrics = learner.update(rollout, actions, rewards)
                 expected_policy_loss = -math.log(4.0)
                 total_loss, policy_loss, value_loss = metrics.tolist()
                 self.assertAlmostEqual(policy_loss, expected_policy_loss, places=5)
@@ -94,7 +93,7 @@ class LearnerTests(unittest.TestCase):
                 self.assertNotEqual(model.policy.weight.data().tobytes(), policy_before)
                 saved_metrics = metrics.data().tobytes()
                 with forbid_readback():
-                    learner.update(rollout, actions, rewards, observation)
+                    learner.update(rollout, actions, rewards)
                 self.assertEqual(metrics.data().tobytes(), saved_metrics)
 
 

@@ -22,7 +22,8 @@ from flask import Flask, Response, abort, jsonify, request, send_from_directory
 RUNS_DIR = Path(__file__).resolve().parent / "runs"
 DIST_DIR = Path(__file__).resolve().parent / "frontend" / "dist"
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_COLUMNS = ("step", "loss", "reward", "steps_per_second")
+_REQUIRED = ("loss", "reward", "steps_per_second")
+_OPTIONAL = ("crashes", "cells_explored")
 _STALE_SECONDS = 30.0
 
 
@@ -76,10 +77,15 @@ def read_points(path: Path) -> list[dict]:
             step = int(row["step"])
         except (TypeError, ValueError):
             continue
-        parsed = {column: _finite(row.get(column, "")) for column in _COLUMNS if column != "step"}
+        parsed = {column: _finite(row.get(column, "")) for column in _REQUIRED}
         if step < 0 or any(value is None for value in parsed.values()):
             continue
-        points.append({"step": step, **parsed})
+        point = {"step": step, **parsed}
+        for column in _OPTIONAL:
+            value = _finite(row.get(column) or "")
+            if value is not None:
+                point[column] = value
+        points.append(point)
     return points
 
 
@@ -187,11 +193,14 @@ def create_app(runs_dir: Path = RUNS_DIR, dist_dir: Path = DIST_DIR) -> Flask:
                 "reward": float(payload["reward"]),
                 "steps_per_second": float(payload["steps_per_second"]),
             }
+            for column in _OPTIONAL:
+                if column not in payload or payload[column] is None:
+                    continue
+                point[column] = float(payload[column])
         except (KeyError, TypeError, ValueError):
             abort(400)
-        if step < 0 or any(not math.isfinite(value) for value in (
-            point["loss"], point["reward"], point["steps_per_second"]
-        )):
+        numbers = [point[column] for column in ("loss", "reward", "steps_per_second", *_OPTIONAL) if column in point]
+        if step < 0 or any(not math.isfinite(value) for value in numbers):
             abort(400)
         app.config["HUB"].publish("point", {"id": run_id, **point})
         return jsonify({"ok": True})

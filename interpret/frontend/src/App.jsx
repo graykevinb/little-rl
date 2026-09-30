@@ -26,6 +26,7 @@ const METRICS = [
   { field: "loss", label: "loss", color: "#e0a23a", digits: 5 },
   { field: "reward", label: "reward", color: "#7dce6a", digits: 3 },
   { field: "steps_per_second", label: "steps/s", color: "#7eb6d6", digits: 1 },
+  { field: "cells_explored", label: "exploration", color: "#6ec8b8", digits: 2, yTitle: "cells explored" },
 ];
 
 function format(value, digits) {
@@ -182,7 +183,7 @@ function RunView() {
       <header className="top">
         <div>
           <h2>{run.name}</h2>
-          <div className="status">{(listed?.status || run.status)} · {run.series.length} points · x = steps</div>
+          <div className="status">{(listed?.status || run.status)} · {run.series.length} points</div>
         </div>
       </header>
       <section className="stats">
@@ -192,21 +193,27 @@ function RunView() {
             <b>{format(latest?.[metric.field], metric.digits)}</b>
           </article>
         ))}
+        <article className="stat">
+          <small style={{ color: "#e07a5f" }}>crashes</small>
+          <b>{format(latest?.crashes, 0)}</b>
+        </article>
       </section>
       <section className="charts">
         {METRICS.map((metric) => (
           <MetricChart key={metric.field} metric={metric} series={run.series} />
         ))}
+        <CrashChart series={run.series} />
       </section>
     </>
   );
 }
 
 function MetricChart({ metric, series }) {
+  const points = series.filter((point) => Number.isFinite(point[metric.field]));
   const data = useMemo(() => ({
     datasets: [{
       label: metric.label,
-      data: series.map((point) => ({ x: point.step, y: point[metric.field] })),
+      data: points.map((point) => ({ x: point.step, y: point[metric.field] })),
       borderColor: metric.color,
       borderWidth: 1.6,
       pointRadius: series.length > 80 ? 0 : 2.5,
@@ -223,7 +230,7 @@ function MetricChart({ metric, series }) {
         return gradient;
       },
     }],
-  }), [metric, series]);
+  }), [metric, points]);
 
   const options = useMemo(() => ({
     animation: false,
@@ -250,6 +257,7 @@ function MetricChart({ metric, series }) {
         grid: { color: "#2a312633" },
       },
       y: {
+        title: metric.yTitle ? { display: true, text: metric.yTitle, color: "#8d9786" } : undefined,
         ticks: { color: "#8d9786", maxTicksLimit: 6 },
         grid: { color: "#2a312655" },
       },
@@ -263,7 +271,71 @@ function MetricChart({ metric, series }) {
         <small>steps</small>
       </div>
       <div className="chart-box">
-        <Line data={data} options={options} />
+        {points.length
+          ? <Line data={data} options={options} />
+          : <p className="muted">No {metric.label} data in this run.</p>}
+      </div>
+    </article>
+  );
+}
+
+function CrashChart({ series }) {
+  const points = useMemo(
+    () => series.filter((point) => Number.isFinite(point.crashes) && Number.isFinite(point.cells_explored)),
+    [series],
+  );
+  const data = useMemo(() => ({
+    datasets: [{
+      label: "total crashes",
+      data: points.map((point) => ({ x: point.cells_explored, y: point.crashes })),
+      borderColor: "#e07a5f",
+      backgroundColor: "#e07a5f",
+      pointRadius: 4,
+      pointHoverRadius: 6,
+      showLine: false,
+    }],
+  }), [points]);
+  const options = useMemo(() => ({
+    animation: false,
+    parsing: false,
+    responsive: true,
+    maintainAspectRatio: false,
+    interaction: { mode: "nearest", intersect: false },
+    plugins: {
+      legend: { display: false },
+      decimation: { enabled: false },
+      tooltip: {
+        callbacks: {
+          title: (items) => `${format(items[0]?.parsed.x, 2)} cells explored`,
+          label: (item) => `total crashes  ${format(item.parsed.y, 0)}`,
+        },
+      },
+    },
+    scales: {
+      x: {
+        type: "linear",
+        title: { display: true, text: "cells explored", color: "#8d9786" },
+        ticks: { color: "#8d9786", maxTicksLimit: 8 },
+        grid: { color: "#2a312633" },
+      },
+      y: {
+        title: { display: true, text: "total crashes", color: "#8d9786" },
+        ticks: { color: "#8d9786", maxTicksLimit: 6 },
+        grid: { color: "#2a312655" },
+        beginAtZero: true,
+      },
+    },
+  }), []);
+  return (
+    <article className="chart-card">
+      <div className="chart-head">
+        <strong style={{ color: "#e07a5f" }}>total crashes</strong>
+        <small>cells explored</small>
+      </div>
+      <div className="chart-box">
+        {points.length
+          ? <Line data={data} options={options} />
+          : <p className="muted">No crash data in this run.</p>}
       </div>
     </article>
   );
