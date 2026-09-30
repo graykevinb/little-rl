@@ -152,6 +152,48 @@ uv run main.py --scene world-a.toml --scene world-b.toml --benchmark
 
 One descriptor (or the default demo) can be independently loaded `B` times with `--batch-size B`. Multiple `--scene` flags must match an explicitly supplied batch size. PNG output is a horizontal strip in scene order. `--frames` counts timed batches; the benchmark reports batches/sec, images/sec, ms/batch, and megapixels/sec across all members. It excludes readback/PNG encoding and includes final device synchronization.
 
+### Metal debug viewer
+
+```sh
+uv run main.py --viewer --batch-size 8
+uv run main.py --viewer --batch-size 8 --precision mixed-fp16 --viewer-fps 30 --viewer-columns 4
+```
+
+The native macOS window shows every batch member in scene order, with zero-based agent indices and a step counter in the title. Resize it to reflow the automatic grid; image aspect ratios are preserved with nearest-neighbor sampling. `--viewer-columns` fixes the column count. The CLI animates independently phased cameras until the window closes or Ctrl-C is pressed. It does not save PNGs, and `--viewer` is mutually exclusive with `--benchmark`.
+
+Training-loop integration:
+
+```python
+from sim.renderer import BatchedRayTracer
+from sim.scene import load_scene
+from sim.viewer import MetalBatchViewer
+
+scenes = [load_scene("sim/scenes/demo.toml") for _ in range(8)]
+renderer = BatchedRayTracer(scenes=scenes, device="METAL")
+cameras = renderer.camera()
+
+with MetalBatchViewer(device=renderer.device, max_fps=30) as viewer:
+    for step in range(10_000):
+        observations = renderer.render(cameras)
+        viewer.update(observations, step=step)
+        # Use observations directly in your policy/training operations.
+        # Closing the debug window does not break this loop.
+renderer.synchronize()
+```
+
+`update()` accepts already-realized, contiguous RGB8 tensors shaped `(H, W, 3)` or `(B, H, W, 3)` on the viewer's Metal device. Contiguous slices are supported, including unaligned RGB byte offsets. Unsupported dtype/device, unrealized tensors, and noncontiguous views are rejected rather than silently converted or copied.
+
+**Zero-copy image path:** `sim/viewer.py` passes the existing `MTLBuffer` and byte offset to the native bridge in `sim/metal_viewer.mm`. Its fragment shader reads RGB8 directly into the window drawable; there is no CPU pixel readback, pixel upload, intermediate image texture, or image clone. Grid metadata is uploaded separately. Rendering and presentation share tinygrad's command queue, so call `update(observations)` **before the next render overwrites that output**. Submitted viewer command buffers are registered with tinygrad so device synchronization and CPU uploads also respect the outstanding reader. The ray-tracing and shading implementation is unchanged.
+
+`update()` returns `True` when a draw was submitted, otherwise `False`. It pumps window events even when throttled; rate-limited, busy, minimized, or occluded observations are dropped. Drawable acquisition runs on a worker rather than blocking training on `nextDrawable`; at most two viewer draws are in flight. Neither `update()` nor `poll()` sleeps or waits for GPU completion. AppKit event processing still runs synchronously on the main thread; this is a debug UI, not a hard real-time API.
+
+Create, poll, update, and close the viewer on the **main thread**. `poll()` / `is_open` process events and report window state; after closure, `update()` simply returns `False` and training can continue. Use the context manager or explicitly call `close()`. Do not concurrently overwrite the observation buffer from another thread while submitting its draw.
+
+Requires a logged-in macOS desktop, Metal, and Xcode Command Line Tools (`xcode-select --install`). The small Objective-C++ bridge is compiled once into a source-hashed temporary cache; no PyObjC or additional Python dependency is required. This integration uses the project's pinned tinygrad Metal internals.
+
+Verification: 41 renderer regressions passed. Native desktop smoke checks exercised eight changing cameras, resizing from a 4×2 to a 3×3 grid, fixed-column CLI viewing, and native window closure followed by further rendering. A readback-guarded run submitted 1,289 draws without CPU pixel readback. A single-image slice at byte offset 969 displayed the expected green image, and noncontiguous/unrealized/wrong-dtype inputs were rejected.
+
+
 ### Precision options
 
 Both renderers accept `precision="fp32"` (default) or `precision="mixed-fp16"`. Select explicitly per GPU; no automatic precision switching or silent fallback is performed.

@@ -1,6 +1,7 @@
-"""Render a demo frame, or measure warmed-up GPU-resident rendering throughput."""
+"""Render a demo frame, view live Metal observations, or measure GPU rendering throughput."""
 
 import argparse
+import math
 import struct
 import time
 import zlib
@@ -24,7 +25,13 @@ def write_png(path: Path, width: int, height: int, pixels: bytes) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--benchmark", action="store_true", help="Measure throughput without image readback or PNG encoding")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--benchmark", action="store_true", help="Measure throughput without image readback or PNG encoding")
+    mode.add_argument("--viewer", action="store_true", help="Show live animated observations in a Metal window until closed")
+    parser.add_argument("--viewer-fps", type=float, default=30.0,
+                        help="Positive finite live-view frame rate (default: 30)")
+    parser.add_argument("--viewer-columns", type=int,
+                        help="Positive viewer grid column count (default: automatic)")
     parser.add_argument("--frames", type=int, default=1000, help="Timed frames, or batches when batch size > 1 (default: 1000)")
     parser.add_argument("--warmup", type=int, default=10, help="Warmup frames/batches; at least 3 for JIT capture (default: 10)")
     parser.add_argument("--width", type=int, default=128)
@@ -39,10 +46,18 @@ def main() -> None:
     parser.add_argument("--precision", choices=("fp32", "mixed-fp16"), default="fp32",
                         help="Shading precision; mixed-fp16 keeps geometry/intersections FP32 (default: fp32)")
     parser.add_argument("--output", type=Path, default=Path("render.png"),
-                        help="PNG path; batches form a horizontal strip in scene order (ignored for benchmarking)")
+                        help="PNG path; batches form a horizontal strip in scene order (ignored for benchmarking/viewing)")
     args = parser.parse_args()
     if args.width <= 0 or args.height <= 0 or args.frames <= 0 or args.warmup < 3:
         parser.error("dimensions and frames must be positive; warmup must be at least 3")
+    if not math.isfinite(args.viewer_fps) or args.viewer_fps <= 0:
+        parser.error("--viewer-fps must be positive and finite")
+    if args.viewer_columns is not None and args.viewer_columns <= 0:
+        parser.error("--viewer-columns must be positive")
+    if args.viewer:
+        if args.device is not None and args.device.split(":")[0].upper() != "METAL":
+            parser.error("--viewer requires a METAL device")
+        args.device = args.device or "METAL"
 
     scene_paths = args.scene or []
     batch_size = args.batch_size if args.batch_size is not None else max(1, len(scene_paths))
@@ -61,7 +76,39 @@ def main() -> None:
         renderer = BatchedRayTracer(args.width, args.height, scenes=scenes,
                                    device=args.device, intersection=args.intersection, precision=args.precision)
     camera = renderer.camera()
-    if args.benchmark:
+    if args.viewer:
+        try:
+            from sim.viewer import MetalBatchViewer
+
+            with MetalBatchViewer(device=renderer.device, max_fps=args.viewer_fps,
+                                  columns=args.viewer_columns) as viewer:
+                frame = 0
+                interval = 1.0 / args.viewer_fps
+                while viewer.poll():
+                    started = time.perf_counter()
+                    angle = frame * interval * 0.35
+                    eyes = []
+                    for member in range(batch_size):
+                        phase = angle + 2.0 * math.pi * member / batch_size
+                        cosine, sine = math.cos(phase), math.sin(phase)
+                        eyes.append((3.2 * cosine + 4.0 * sine,
+                                     2.2 + 0.2 * math.sin(phase),
+                                     4.0 * cosine - 3.2 * sine))
+                    target = (0.0, 0.6, 0.0)
+                    next_camera = (renderer.camera(eye=eyes[0], target=target) if batch_size == 1
+                                   else renderer.camera(eyes=eyes, targets=[target] * batch_size))
+                    camera.assign(next_camera).realize()
+                    images = renderer.render(camera)
+                    viewer.update(images, step=frame)
+                    frame += 1
+                    remaining = interval - (time.perf_counter() - started)
+                    if remaining > 0:
+                        time.sleep(remaining)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            renderer.synchronize()
+    elif args.benchmark:
         for _ in range(args.warmup):
             renderer.render(camera)
         renderer.synchronize()
