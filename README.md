@@ -114,7 +114,7 @@ pixels = image.data().tobytes()  # explicit synchronized CPU readback
 ## Rendering / performance
 
 - One normalized primary ray per pixel, two-sided Möller–Trumbore triangle intersections, nearest-hit selection, and a sky gradient. Ray interval is `(1e-4, 1e6)` world units.
-- `sim/bvh.py` builds a static median-split BVH on the CPU: four-triangle leaves, depth-first node layout, and escape indices for stackless traversal. One Metal thread traces one ray, pruning AABBs against the closest distance. Original triangle IDs are retained for Tensor material/normal lookup; exactly equal distances prefer the lowest original ID.
+- `sim/bvh.py` builds a static surface-area BVH on the CPU: splits sweep distinct AABB-center boundaries to minimize child area × triangle count, with at most two triangles per leaf and balanced fallback for coincident centers. Nodes retain depth-first layout and escape indices for stackless traversal. One Metal thread traces one ray, pruning AABBs against the closest distance. Original triangle IDs are retained for Tensor material/normal lookup; exactly equal computed distances prefer the lowest original ID.
 - The closest-hit operation returns float32 distance/u/v and int32 triangle ID (`-1` on miss). It is exposed through `Tensor.custom_kernel()` and a custom PROGRAM UOp; traversal is handwritten Metal, not a portable algorithm expressed in UOps. All resources are ordinary tinygrad buffers. Ray generation, barycentric normal interpolation, material lookup, checker evaluation, shading, and RGB8 conversion remain standard Tensor operations.
 - Geometry, BVH buffers, and pixel rays are precomputed once. The ray origin is copied into a dedicated 12-byte GPU buffer before the hit query: leaving it as a camera-buffer view produced stale-origin results during JIT replay in this tinygrad version. No per-frame CPU readback or scene upload is needed.
 - The Tensor reference path broadcasts intersections in tiles of at most 1,024 rays, followed by nearest-distance/index reductions. Its work remains linear in scene triangle count per pixel. The BVH path traces the full ray buffer without allocating ray × triangle candidate tensors.
@@ -124,17 +124,25 @@ pixels = image.data().tobytes()  # explicit synchronized CPU readback
 
 ### Observed benchmark
 
-Measured on the development Mac with the **674-triangle** demo at **128×128**, 1,000 warmed-up frames, excluding readback and encoding:
+Matched comparison against the all-Metal triangle renderer at commit `c8f28f4c4265f791bd825bd539ad3bde3448e33f`: same **674-triangle** demo, **128×128** rays, camera, and `BEAM=2 JITBEAM=2` environment. End-to-end numbers are medians of three synchronized 1,000-frame runs; compilation, readback, and encoding are excluded. All three rendered the same default image, with output checked after JIT capture and timed replay.
 
-| BVH execution | Elapsed | FPS | ms/frame |
+| Implementation | ms/frame | FPS | Complete graph GPU time |
 | --- | ---: | ---: | ---: |
-| Default CLI | 0.622407 s | 1,606.7 | 0.6224 |
-| `BEAM=2 JITBEAM=2` CLI | 0.613863 s | 1,629.0 | 0.6139 |
-| Tuned smoke, with output checked before/after timed replay | 0.695020 s | 1,438.8 | 0.6950 |
+| Historical all-Metal renderer | 0.1849 | 5,409.6 | 160.7 µs |
+| Tensor shading + median BVH, before optimization | 0.4976 | 2,009.5 | 220.0 µs |
+| Tensor shading + surface-area BVH, now | 0.4346 | 2,300.9 | 139.3 µs |
 
-The tuned BVH capture used one JIT graph group and preserved the rendered image across 1,000 timed replays. The earlier untuned Tensor baseline was **69.5 FPS / 14.3879 ms/frame**. These are fixed-camera measurements on this machine, not portable performance guarantees.
+The hierarchy change reduced end-to-end frame time by **12.7%** and graph GPU time by **36.7%**. The historical renderer remains **2.35× faster end to end** in this comparison; a sixfold gap was not reproduced.
 
-Verification: **26 regression tests** passed, including closest-hit distance/ID/barycentrics against an independent scalar reference, traversal-order-independent equal-distance ties, parallel rays, back faces, empty scenes, rectangular images, and moving cameras after JIT capture. A tuned full-demo smoke matched brute-force Tensor CPU output exactly for two camera views and stayed byte-identical across repeated frames for three views.
+GPU timestamps from separate, validated hit-only batches of 64 dispatches measured **159.0 µs** for the historical intersection-only shader, **38.3 µs** for the previous query, and **18.9 µs** for the optimized query. These cache-warm, batched query timings are not complete-frame latency. Individually dispatched current queries measured **188.7 → 106.8 µs**; mixing isolated, batched, and whole-frame timings would give misleading conclusions.
+
+Instrumented traversal work fell from **31.18 → 9.54 AABB tests/ray** and **6.62 → 2.71 triangle tests/ray**. The hierarchy grew from **511 → 721 nodes**, trading one-time construction/storage for less traversal work. Leaf-order geometry packing, scalar shader math, alternate slab tests, and alternate threadgroup sizes were measured but not adopted: the retained change is hierarchy construction only. Ray generation and shading remain Tensor code.
+
+The optimized path still captures **eight kernels in one graph** versus the historical renderer's single fused kernel. Although its measured graph GPU time is now lower, synchronized frame time remains higher. This establishes a remaining execution/submission gap, not a slow-BVH explanation; it does not isolate one runtime cause.
+
+A separate tuned CLI smoke measured **2,076.1 FPS / 0.4817 ms/frame**. Throughput varies with run conditions; these are fixed-camera observations on this machine, not portable performance guarantees.
+
+Verification: **28 regression tests** passed, including closest-hit distance/ID/barycentrics against an independent scalar reference, traversal-order-independent exact ties, coincident-center fallback, overlapping bounds, parallel rays, back faces, empty scenes, rectangular images, and moving cameras after JIT capture. Metal and CPU CLI images were rendered and visually inspected. The historical/current default images matched byte-for-byte in the comparison. Earlier tuned smoke checks matched brute-force Tensor CPU output exactly for two camera views and stayed byte-identical across repeated frames for three views.
 
 **Numerical boundary caveat:** the third smoke view had 43 CPU/BVH checker-edge pixel differences. Hit IDs matched and distances/barycentrics agreed within float32 rounding; positions lay within float32 rounding of integer checker coordinates. A one-ULP distance difference can change `floor()` and therefore select the other checker color. No checker snapping or extra tolerance was added to rendering.
 

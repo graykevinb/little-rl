@@ -75,6 +75,24 @@ class MetalBVHTests(unittest.TestCase):
         self.assertAlmostEqual(hit[2], 0.2, places=6)
         self.assertAlmostEqual(hit[3], 0.2, places=6)
 
+    def test_coincident_box_centers_preserve_nearest_hit_and_original_id(self):
+        # Power-of-two scales keep the equal distances exactly tied in float32.
+        radii = [2**i for i in range(17)]
+        triangles = [Triangle((-r, -r, 0), (r, -r, 0), (0, r, 0), (1, 0, 0)) for r in radii]
+        hits = self.query(triangles, (0, 0, 3), [(0, 0, -1), (0, 0, 1)])
+        self.assertEqual(hits[0], (3.0, 0, 0.25, 0.5))
+        self.assertEqual(hits[1], (1e6, -1, 0.0, 0.0))
+
+    def test_large_overlapping_bounds_do_not_hide_small_nearest_triangle(self):
+        large = Triangle((-1000, -1000, -2), (1000, -1000, -2), (0, 1000, -2), (0, 1, 0))
+        small = Triangle((-1, -1, 1), (1, -1, 1), (0, 1, 1), (1, 0, 0))
+        offscreen = [Triangle((x, -1, 0), (x+1, -1, 0), (x, 1, 0), (0, 0, 1)) for x in range(10, 30, 2)]
+        triangles = (large, *offscreen, small)
+        hits = self.query(triangles, (0, 0, 3), [(0, 0, -1), (0.2, 0, -1)])
+        for hit in hits:
+            self.assertEqual(hit[1], len(triangles)-1)
+            self.assertEqual(hit[0], 2.0)
+
     def test_parallel_slab_boundary_and_back_face(self):
         triangle = Triangle((0, -1, 0), (2, -1, 0), (0, 1, 0), (1, 0, 0))
         for origin, directions, ids in [((0, 0, 3), [(0, 0, -1), (0, 1, 0), (-1, 0, 0)], [0, -1, -1]),

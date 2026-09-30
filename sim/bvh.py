@@ -1,4 +1,4 @@
-"""Static CPU-built BVH and a closest-hit-only Metal operation for tinygrad.
+"""Static CPU-built surface-area BVH and a closest-hit-only Metal operation for tinygrad.
 
 The handwritten shader is wrapped in a custom PROGRAM UOp, not an implementation
 of traversal in portable UOps. Rays, shading and image conversion remain Tensor
@@ -22,8 +22,45 @@ class PackedBVH:
     triangle_ids: tuple[int, ...]  # Leaf order -> original scene triangle ID.
 
 
+def _merge_bounds(a: tuple[float, ...], b: tuple[float, ...]) -> tuple[float, ...]:
+    return tuple(min(a[k], b[k]) for k in range(3)) + tuple(max(a[k], b[k]) for k in range(3, 6))
+
+
+def _half_area(box: tuple[float, ...]) -> float:
+    x, y, z = (box[a+3] - box[a] for a in range(3))
+    return x*y + y*z + z*x
+
+
+def _sah_split(indices: list[int], boxes: list[tuple[float, ...]],
+               centers: list[tuple[float, ...]]) -> tuple[list[int], int]:
+    """Sweep all distinct AABB-center boundaries; minimize area × primitive count.
+
+    The parent traversal cost is constant across candidates, so only
+    child costs are needed. Coincident centers fall back to a balanced split.
+    """
+    best, best_cost = None, math.inf
+    for axis in range(3):
+        ordered = sorted(indices, key=lambda i: centers[i][axis])
+        if centers[ordered[0]][axis] == centers[ordered[-1]][axis]:
+            continue
+        prefix = []
+        box = boxes[ordered[0]]
+        for i in ordered:
+            box = _merge_bounds(box, boxes[i])
+            prefix.append(box)
+        suffix = boxes[ordered[-1]]
+        for split in range(len(ordered)-1, 0, -1):
+            suffix = _merge_bounds(suffix, boxes[ordered[split]])
+            if centers[ordered[split-1]][axis] == centers[ordered[split]][axis]:
+                continue
+            cost = split*_half_area(prefix[split-1]) + (len(ordered)-split)*_half_area(suffix)
+            if cost < best_cost:
+                best_cost, best = cost, (ordered, split)
+    return best if best is not None else (indices, len(indices)//2)
+
+
 def build_bvh(mesh: TriangleMesh) -> PackedBVH:
-    """Median centroid split, four-triangle leaves, preorder escape indices."""
+    """Surface-area splits, at most two triangles per leaf, preorder escapes."""
     geometry, triangle_bounds, centers = [], [], []
     for triangle in mesh.triangles:
         vertices = (triangle.v0, triangle.v1, triangle.v2)
@@ -38,28 +75,27 @@ def build_bvh(mesh: TriangleMesh) -> PackedBVH:
         geometry.append((*triangle.v0, *e1, *e2, area*1e-8))
         lo = tuple(min(v[axis] for v in vertices) for axis in range(3))
         hi = tuple(max(v[axis] for v in vertices) for axis in range(3))
-        triangle_bounds.append((lo, hi))
-        centers.append(tuple(sum(v[axis] for v in vertices)/3 for axis in range(3)))
+        triangle_bounds.append((*lo, *hi))
+        centers.append(tuple((lo[axis]+hi[axis])*0.5 for axis in range(3)))
 
     bounds, nodes, triangle_ids = [], [], []
 
     def visit(indices):
         index = len(nodes)
-        lo = tuple(min(triangle_bounds[i][0][axis] for i in indices) for axis in range(3))
-        hi = tuple(max(triangle_bounds[i][1][axis] for i in indices) for axis in range(3))
+        box = triangle_bounds[indices[0]]
+        for i in indices[1:]:
+            box = _merge_bounds(box, triangle_bounds[i])
+        lo, hi = box[:3], box[3:]
         # Includes planar bounds and the intersection's barycentric edge tolerance.
         pad = tuple(1e-5*max(1.0, abs(lo[i]), abs(hi[i]), hi[i]-lo[i]) for i in range(3))
         bounds.append(tuple(lo[i]-pad[i] for i in range(3)) + tuple(hi[i]+pad[i] for i in range(3)))
         nodes.append((0, 0, 0))
-        if len(indices) <= 4:
+        if len(indices) <= 2:
             first = len(triangle_ids)
             triangle_ids.extend(indices)
             nodes[index] = (len(nodes), first, len(indices))
         else:
-            spans = [max(centers[i][axis] for i in indices)-min(centers[i][axis] for i in indices) for axis in range(3)]
-            axis = max(range(3), key=spans.__getitem__)
-            indices.sort(key=lambda i: centers[i][axis])
-            middle = len(indices)//2
+            indices, middle = _sah_split(indices, triangle_bounds, centers)
             visit(indices[:middle])
             visit(indices[middle:])
             nodes[index] = (len(nodes), 0, 0)
