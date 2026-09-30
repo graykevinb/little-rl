@@ -43,18 +43,29 @@ def collect_rollout(batch: MazeBatch, dynamics: MazeDynamics, learner: Learner, 
     actions = Tensor.empty(episode_length, size, device=device, dtype=dtypes.int32).realize()
     rewards = Tensor.empty(episode_length, size, device=device, dtype=dtypes.float32).realize()
     collisions = Tensor.zeros(size, device=device, dtype=dtypes.int32).realize()
+    hidden, cell = learner.model.initial_state(size)
+    previous_actions = Tensor.full((size,), -1, device=device, dtype=dtypes.int32).realize()
+    previous_rewards = Tensor.zeros(size, device=device).realize()
     def advance():
         cameras = dynamics._make_cameras(dynamics.x, dynamics.z, dynamics.heading)
         observation = grayscale(batch.renderer._trace(cameras))
-        action = learner.sample(observation)
+        action, (next_hidden, next_cell) = learner.sample(
+            observation, (hidden, cell), previous_actions, previous_rewards)
         x, z, heading, visited, reward, collided = dynamics._next_state(
             action, dynamics.x, dynamics.z, dynamics.heading, dynamics.visited)
+        # Consume the old recurrent/environment state before committing any buffer.
+        Tensor.realize(x, z, heading, visited, reward, collided, next_hidden, next_cell)
+        hidden.assign(next_hidden)
+        cell.assign(next_cell)
+        previous_actions.assign(action)
+        previous_rewards.assign(reward)
         dynamics.x.assign(x)
         dynamics.z.assign(z)
         dynamics.heading.assign(heading)
         dynamics.visited.assign(visited)
         collisions.assign(collisions + collided.cast(dtypes.int32))
-        Tensor.realize(dynamics.x, dynamics.z, dynamics.heading, dynamics.visited, collisions)
+        Tensor.realize(dynamics.x, dynamics.z, dynamics.heading, dynamics.visited, collisions,
+                       hidden, cell, previous_actions, previous_rewards)
         return observation, action, reward
 
     advance_jit = TinyJit(advance)

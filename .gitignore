@@ -6,3 +6,4 @@ interpret/runs/*.json
 interpret/runs/*.lock
 interpret/runs/*.tmp
 .DS_Store
+checkpoints/

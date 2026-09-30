@@ -151,7 +151,7 @@ There is no ceiling. `horizontal_walls[z][x]` marks the edge from `(x,z)` to
 `(x+1,z)`; `vertical_walls[z][x]` marks `(x,z)` to `(x,z+1)`. `True` means closed.
 `sim.dynamics.MazeDynamics` uploads these arrays for exact GPU cell-transition
 collision checks and exploration rewards. The headless trainer below combines
-this state with rendered observations and a CNN actor-critic.
+this state with rendered observations and a CNN-LSTM actor-critic.
 
 ```python
 from sim.environments import MazeEnvironments
@@ -196,13 +196,13 @@ single-scene renders. Singleton CPU PNG output and mixed-FP16 Metal benchmarking
 were also exercised. The native CLI viewer displayed four rotating maze cameras
 and exited cleanly after the finite smoke run.
 
-### Headless CNN training
+### Headless CNN-LSTM training
 
 ```sh
-uv run python -m train.main --maze 8 8 --batch-size 16 --episode-length 32 --batches 100 \
-    --device METAL --simulator-precision mixed-fp16 --mixed-precision-training --log-every 10
+uv run python -m train.main --maze 8 8 --batch-size 16 --episode-length 256 --batches 100 \
+    --device METAL --simulator-precision mixed-fp16 --mixed-precision-training --log-every 10 --save-every 10
 uv run python -m train.main --maze 4 4 --batch-size 2 --episode-length 6 --batches 2 \
-    --device METAL --checkpoint policy.safetensors
+    --device METAL --save-every 1
 ```
 
 Training does not import or create a viewer. The renderer produces **64×64 RGB8**
@@ -212,28 +212,79 @@ There is no pixel readback, image encoding, resize, or CPU physics in a rollout.
 The CLI reads six aggregate metrics at episode boundaries, every `--log-every N`
 batches (default 1), and always after the final batch. Checkpoint writing also transfers weights.
 
-The initial model has three ReLU convolutions (16/32/32 channels, kernels 8/4/3,
-strides 4/2/1), a 128-unit ReLU layer, four policy logits, and a scalar value head.
-On-policy A2C samples categorical actions on-device. After **all B agents finish
-`--episode-length` timesteps**, it recomputes the full episode, applies one Adam update
-with learning rate `3e-4`, value-loss coefficient `0.5`, and entropy coefficient
-`0.01`, then requests fresh mazes. `--gamma` defaults to `0.99`. Episode completion
-is terminal: discounted targets have zero continuation value. There is no final
-bootstrap render or critic evaluation. Rewards, targets and policy advantages
-are detached from actor/critic gradient paths as appropriate.
+The CLI always saves a final model, including on **Ctrl-C**. Each invocation creates
+a unique `checkpoints/<UTC timestamp>-<unique suffix>/` directory and prints its
+location. `--save-every N` saves `batch-000010.safetensors`, etc., after every N
+completed optimizer updates; it defaults to **10** and requires a positive integer.
+Use `--save-every 1` for every batch or `--save-every 2` for every other batch.
+Saving is independent of `--log-every` and `--no-interpret`. Checkpoint I/O is
+included in the reported training throughput.
+
+`final.safetensors` is saved at normal completion even when the final batch is not
+a save boundary. Ctrl-C requests shutdown at the next batch boundary: the current
+rollout/update finishes, its metrics are logged, final weights are saved, and the
+logger closes. This can take the remaining duration of a batch, including warmup;
+repeated Ctrl-C requests do not abort the final save. If interrupted during
+initialization, initialization finishes and the initial model is saved without
+starting a training batch. The previous `--checkpoint` CLI option is removed.
+These files contain model weights, not optimizer-resume state.
+
+The visual encoder has three ReLU convolutions (16/32/32 channels, kernels 8/4/3,
+strides 4/2/1) and a 128-unit ReLU projection. Its output is concatenated with the
+previous action (four-way one-hot) and previous reward, then fed into a single-layer
+**256-unit LSTM**. The hidden state drives four policy logits and a scalar value head.
+Hidden/cell states are independent per agent and persist throughout the episode;
+fresh mazes reset both states to zero. At the first step, previous action is `-1`
+(all-zero one-hot) and previous reward is zero. Memory is a learned summary of visual
+history, not an explicit map or a guarantee of successful exploration.
+
+On-policy recurrent A2C samples categorical actions on-device. After **all B agents
+finish `--episode-length` timesteps** (default **256**), it re-encodes observations
+and unrolls the LSTM in time order using the recorded previous actions/rewards.
+Backpropagation is truncated every **64 steps**: hidden/cell states carry across
+chunks, but their gradients are detached. Chunk gradients accumulate into one Adam
+update with learning rate `3e-4`, value-loss coefficient `0.5`, and entropy coefficient
+`0.01`, then training requests fresh mazes. `--gamma` defaults to `0.99`.
+Discounted targets use the **entire terminal episode**, including rewards beyond
+chunk boundaries; there is no chunk-terminal reset or bootstrap. Episode completion
+has zero continuation value. Rewards, targets and policy advantages are detached
+from actor/critic gradient paths as appropriate.
+
+Loss is not an exploration score. The actor minimizes
+`-mean(log π(action|history) * (return_target - value))`, and the critic minimizes
+`mean((value - return_target)^2)`. Higher-reward episodes can increase both the
+positive policy advantages and the critic's target error, so total loss can rise
+with reward. These targets change on every rollout; loss need not decrease
+monotonically. Judge policy progress by return, coverage and collisions over many
+episodes, rather than by total loss alone.
 
 Precision switches are independent; both default to FP32:
 - `--simulator-precision mixed-fp16` uses FP16 shading; geometry/intersections remain FP32.
-- `--mixed-precision-training` uses FP16 CNN compute, FP32 master weights, Adam state,
-  logits, values and losses, with fixed loss scaling of 128.
+- `--mixed-precision-training` uses FP16 CNN encoder compute; the LSTM, output heads,
+  master weights, Adam state, logits, values and losses remain FP32, with fixed loss scaling of 128.
 
-One TinyJit captures camera construction, rendering, luminance, categorical sampling,
-motion and persistent state commits together. Metal uses the renderer's existing
+One TinyJit captures camera construction, rendering, luminance, recurrent inference,
+categorical sampling, motion and persistent state commits together. Metal uses the renderer's existing
 fixed-binding queued replay path, without a per-step device wait. Episode storage
-copies remain outside capture to preserve reused outputs. The optimizer update
-is separately captured and replayed across episodes; logging is outside both.
+copies remain outside capture to preserve reused outputs. Recurrent backward
+chunks execute without TinyJit capture, reusing tinygrad's compiled kernels;
+capturing a 64-step backward graph failed to complete in Metal smoke runs.
+The optimizer step has its own capture. Logging stays outside capture.
 New maze geometry still requires capture at each episode batch, and replacement
 synchronizes the old renderer before releasing its resources.
+
+Model construction, policy sampling and learning locally disable tinygrad's
+diagnostic op metadata (`TRACEMETA=0`). In tinygrad 0.14, eager backward appends
+metadata tuples to reused graph nodes, progressively increasing CPU backward cost
+even when GPU memory and live tensor counts stay flat. Disabling those diagnostic
+labels leaves the numerical objective, gradients, LSTM resets and dashboard
+metrics unchanged. It does not disable kernel timing/profiling.
+
+Sustained smoke verification: 30 batches of 8 agents × 256 steps on an 8×8 maze,
+Metal with mixed-precision training. Batches 6–30 stayed at approximately
+338–344 transitions/s instead of the earlier run's decline to 94 transitions/s.
+The matching seeded losses/returns remained unchanged at printed precision;
+all 65 regressions passed.
 
 The deliberately discrete motion model stays at cell centres:
 
@@ -272,7 +323,7 @@ Rollout buffers preserve observations/actions/rewards before JIT storage is reus
 from train.main import HeadlessTrainer, TrainingConfig
 
 trainer = HeadlessTrainer(TrainingConfig(
-    seed=42, grid_width=8, grid_height=8, batch_size=16, episode_length=32, device="METAL",
+    seed=42, grid_width=8, grid_height=8, batch_size=16, episode_length=256, device="METAL",
     simulator_precision="mixed-fp16", mixed_precision_training=True,
 ))
 metrics = trainer.train_batch()  # GPU [loss, policy_loss, value_loss, return, collisions, coverage]
@@ -282,8 +333,16 @@ trainer.save("policy.safetensors")  # inference weights, not optimizer-resume st
 
 Printed return/collisions are per-agent batch means; coverage includes the spawn
 cell. Throughput includes generation, upload, render warmup/capture, rollout and
-learning, rather than reporting renderer-only FPS. This feedforward CNN is a
-loop-validation baseline; its input has no explicit exploration memory.
+learning, rather than reporting renderer-only FPS. Saved checkpoints contain the
+CNN, LSTM and policy/value weights, but not live episode memory or optimizer state.
+The recurrent architecture is incompatible with earlier feedforward checkpoints.
+
+For direct inference, call `model.initial_state(B)` at episode start, then
+`logits, values, state = model(observations, state, previous_actions, previous_rewards)`
+each step. Pass the returned state into the next call, along with the action taken
+and reward received. Initial previous actions are int32 `-1`, and initial rewards
+are float32 zero; keep all tensors on the model's device. `learner.sample` accepts
+the same inputs and returns `(actions, state)` with detached, realized state.
 
 ### Interpret dashboard
 

@@ -1,10 +1,13 @@
-"""Headless 64x64 grayscale CNN actor-critic training on closed maze batches."""
+"""Headless 64x64 grayscale CNN-LSTM actor-critic training on closed maze batches."""
 
 import argparse
 import math
+import os
+import signal
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import mkdtemp
 
 from tinygrad import Device, Tensor
 from tinygrad.nn.state import get_state_dict, safe_save
@@ -22,7 +25,7 @@ class TrainingConfig:
     grid_width: int = 8
     grid_height: int = 8
     batch_size: int = 8
-    episode_length: int = 32
+    episode_length: int = 256
     simulator_precision: str = "fp32"
     mixed_precision_training: bool = False
     learning_rate: float = 3e-4
@@ -84,24 +87,25 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--maze", nargs=2, type=int, default=(8, 8), metavar=("COLUMNS", "ROWS"))
     parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--episode-length", type=int, default=32, help="Steps per complete terminal episode")
+    parser.add_argument("--episode-length", type=int, default=256, help="Steps per complete terminal episode")
     parser.add_argument("--simulator-precision", choices=("fp32", "mixed-fp16"), default="fp32")
     parser.add_argument("--mixed-precision-training", action="store_true",
-                        help="FP16 CNN compute with FP32 weights, losses and Adam state")
+                        help="FP16 CNN encoder compute with FP32 LSTM, weights, losses and Adam state")
     parser.add_argument("--log-every", type=int, default=1, help="Read back metrics every N episode batches")
     parser.add_argument("--batches", type=int, default=100, help="Environment batches / optimizer updates")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--gamma", type=float, default=0.99)
     parser.add_argument("--device", help="tinygrad device; defaults to automatic selection (METAL on this Mac)")
-    parser.add_argument("--checkpoint", type=Path, help="Optional final inference-weight safetensors file")
+    parser.add_argument("--save-every", type=int, default=10, metavar="N",
+                        help="Save numbered model weights every N batches (default: %(default)s); always save final weights")
     parser.add_argument("--no-interpret", action="store_true",
                         help="Skip the interpret CSV and live dashboard")
     parser.add_argument("--interpret-url", default="http://127.0.0.1:8765",
                         help="interpret server for live updates (default: %(default)s)")
     args = parser.parse_args()
-    if args.batches <= 0 or args.log_every <= 0:
-        parser.error("--batches and --log-every must be positive")
+    if args.batches <= 0 or args.log_every <= 0 or args.save_every <= 0:
+        parser.error("--batches, --log-every and --save-every must be positive")
     try:
         config = TrainingConfig(seed=args.seed, grid_width=args.maze[0], grid_height=args.maze[1],
                                 batch_size=args.batch_size, episode_length=args.episode_length,
@@ -110,34 +114,58 @@ def main() -> None:
                                 learning_rate=args.learning_rate, gamma=args.gamma, device=args.device)
     except ValueError as exc:
         parser.error(str(exc))
-    trainer = HeadlessTrainer(config)
-    print(f"{trainer.device} | headless A2C | 64x64 grayscale | maze {config.grid_width}x{config.grid_height} | "
-          f"batch {config.batch_size} | episode length {config.episode_length} | "
-          f"simulator {config.simulator_precision} | training "
-          f"{'mixed-fp16' if config.mixed_precision_training else 'fp32'}", flush=True)
+    checkpoint_root = Path("checkpoints")
+    checkpoint_root.mkdir(exist_ok=True)
+    checkpoint_dir = Path(mkdtemp(prefix=time.strftime("%Y%m%dT%H%M%SZ-", time.gmtime()),
+                                 dir=checkpoint_root))
+    trainer = None
     logger = None
-    if not args.no_interpret:
-        logger = RunLogger(
-            name=f"maze {config.grid_width}x{config.grid_height} seed {config.seed}",
-            server=args.interpret_url,
-            meta={
-                "seed": config.seed,
-                "grid": f"{config.grid_width}x{config.grid_height}",
-                "batch_size": config.batch_size,
-                "episode_length": config.episode_length,
-                "simulator_precision": config.simulator_precision,
-                "mixed_precision_training": config.mixed_precision_training,
-                "device": trainer.device,
-            },
-        )
-        print(f"interpret run {logger.run_id} -> {logger.path}", flush=True)
+    stop_requested = False
+
+    def request_stop(signum, frame):
+        nonlocal stop_requested
+        if not stop_requested:
+            stop_requested = True
+            # Avoid reentrant buffered I/O from a signal handler.
+            os.write(2, b"\nStop requested; finishing the current batch before saving final weights.\n")
+
+    previous_sigint = signal.signal(signal.SIGINT, request_stop)
     try:
+        trainer = HeadlessTrainer(config)
+        print(f"{trainer.device} | headless recurrent A2C | CNN-LSTM | 64x64 grayscale | maze {config.grid_width}x{config.grid_height} | "
+              f"batch {config.batch_size} | episode length {config.episode_length} | "
+              f"simulator {config.simulator_precision} | training "
+              f"{'mixed-fp16' if config.mixed_precision_training else 'fp32'}", flush=True)
+        print(f"Checkpoints: {checkpoint_dir} | save every {args.save_every} batches", flush=True)
+        if not args.no_interpret:
+            logger = RunLogger(
+                name=f"maze {config.grid_width}x{config.grid_height} seed {config.seed}",
+                server=args.interpret_url,
+                meta={
+                    "seed": config.seed,
+                    "grid": f"{config.grid_width}x{config.grid_height}",
+                    "batch_size": config.batch_size,
+                    "episode_length": config.episode_length,
+                    "simulator_precision": config.simulator_precision,
+                    "mixed_precision_training": config.mixed_precision_training,
+                    "device": trainer.device,
+                    "checkpoint_dir": str(checkpoint_dir.resolve()),
+                    "save_every": args.save_every,
+                },
+            )
+            print(f"interpret run {logger.run_id} -> {logger.path}", flush=True)
         started = time.perf_counter()
         pending_batches = 0
         for index in range(args.batches):
+            if stop_requested:
+                break
             metrics = trainer.train_batch()
             pending_batches += 1
-            if (index + 1) % args.log_every and index + 1 != args.batches:
+            if trainer.batches_trained % args.save_every == 0:
+                path = checkpoint_dir / f"batch-{trainer.batches_trained:06d}.safetensors"
+                trainer.save(path)
+                print(f"Saved inference weights to {path}", flush=True)
+            if (index + 1) % args.log_every and index + 1 != args.batches and not stop_requested:
                 continue
             loss, policy, value, reward, collisions, coverage = metrics.tolist()
             elapsed = time.perf_counter() - started
@@ -153,11 +181,17 @@ def main() -> None:
             pending_batches = 0
             started = time.perf_counter()
     finally:
-        if logger is not None:
-            logger.close()
-    if args.checkpoint is not None:
-        trainer.save(args.checkpoint)
-        print(f"Saved inference weights to {args.checkpoint}")
+        try:
+            if trainer is not None:
+                path = checkpoint_dir / "final.safetensors"
+                trainer.save(path)
+                print(f"Saved final inference weights to {path}", flush=True)
+        finally:
+            try:
+                if logger is not None:
+                    logger.close()
+            finally:
+                signal.signal(signal.SIGINT, previous_sigint)
 
 
 if __name__ == "__main__":
