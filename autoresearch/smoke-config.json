@@ -1,0 +1,16 @@
+{
+  "seed": 42,
+  "grid_width": 2,
+  "grid_height": 2,
+  "batch_size": 1,
+  "episode_length": 3,
+  "simulator_precision": "fp32",
+  "mixed_precision_training": false,
+  "learning_rate": 0.0003,
+  "gamma": 0.99,
+  "device": "CPU",
+  "warmup_batches": 2,
+  "measured_batches": 1,
+  "max_measured_batches": 1,
+  "gpu_sampler": false
+}

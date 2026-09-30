@@ -1,0 +1,14 @@
+# Loaded only by autoresearch.controller; ordinary omp chats are unchanged.
+modelRoles:
+  research_coordinator: openai-codex/gpt-6.1-sol:high
+  research_worker: openai-codex/gpt-6.1-sol:high
+  research_observer: openai-codex/gpt-6-luna:low
+advisor:
+  enabled: false
+retry:
+  modelFallback: false
+task:
+  maxConcurrency: 2
+  maxRecursionDepth: 0
+providers:
+  cacheWarming: idle

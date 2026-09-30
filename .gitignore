@@ -7,3 +7,5 @@ interpret/runs/*.lock
 interpret/runs/*.tmp
 .DS_Store
 checkpoints/
+autoresearch/results/
+autoresearch/verification/

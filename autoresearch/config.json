@@ -1,0 +1,28 @@
+{
+  "seed": 42,
+  "grid_width": 8,
+  "grid_height": 8,
+  "batch_size": 8,
+  "episode_length": 256,
+  "simulator_precision": "fp32",
+  "mixed_precision_training": false,
+  "learning_rate": 0.0003,
+  "gamma": 0.99,
+  "device": "METAL",
+  "warmup_batches": 2,
+  "measured_batches": 1,
+  "max_measured_batches": 12,
+  "pairs": 5,
+  "minimum_effect": 0.03,
+  "plateau_window": 8,
+  "timeout_seconds": 3600,
+  "gpu_sampler": ["sudo", "-n", "/usr/bin/powermetrics", "--samplers", "gpu_power", "-i", "100", "--buffer-size", "1"],
+  "models": {
+    "coordinator": "openai-codex/gpt-6.1-sol",
+    "researcher": "openai-codex/gpt-6.1-sol",
+    "observer": "openai-codex/gpt-6-luna"
+  },
+  "researchers": 2,
+  "model_timeout_seconds": 1800,
+  "required_bottlenecks": ["environment-reset", "rollout-capture", "renderer", "cnn-lstm", "backward-optimizer", "host-dispatch-gaps"]
+}

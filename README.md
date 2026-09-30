@@ -205,6 +205,13 @@ uv run python -m train.main --maze 4 4 --batch-size 2 --episode-length 6 --batch
     --device METAL --save-every 1
 ```
 
+Training CLI invocations now share a machine-wide lock with the serialized
+autoresearch benchmark queue, so a manual loop waits rather than competing.
+See [autoresearch setup and commands](autoresearch/README.md) for the Sol
+coordinator/two-researcher workflow, Luna result ingestion, JIT=2/JITBEAM=2
+comparisons, regression gates, negative-result reports and completion policy.
+Setup does not start the full research run.
+
 Training does not import or create a viewer. The renderer produces **64×64 RGB8**
 device tensors; GPU luminance conversion (`0.299 R + 0.587 G + 0.114 B`) produces
 normalized float32 **`(B,1,64,64)` grayscale** inputs directly for the CNN.

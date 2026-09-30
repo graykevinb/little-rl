@@ -84,6 +84,15 @@ class HeadlessTrainer:
 
 
 def main() -> None:
+    # Manual CLI runs cooperate with the same machine-wide research lock.
+    # The benchmark calls HeadlessTrainer directly while owning this lock.
+    from autoresearch.benchmark import training_lock
+
+    with training_lock():
+        _run_cli()
+
+
+def _run_cli() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--maze", nargs=2, type=int, default=(8, 8), metavar=("COLUMNS", "ROWS"))
     parser.add_argument("--batch-size", type=int, default=8)
