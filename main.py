@@ -36,6 +36,8 @@ def main() -> None:
                         help="Positive batch size; inferred from --scene count, otherwise 1. A single scene is repeated.")
     parser.add_argument("--intersection", choices=("auto", "bvh", "tensor"), default="auto",
                         help="Closest-hit implementation: auto uses BVH on Metal, Tensor elsewhere")
+    parser.add_argument("--precision", choices=("fp32", "mixed-fp16"), default="fp32",
+                        help="Shading precision; mixed-fp16 keeps geometry/intersections FP32 (default: fp32)")
     parser.add_argument("--output", type=Path, default=Path("render.png"),
                         help="PNG path; batches form a horizontal strip in scene order (ignored for benchmarking)")
     args = parser.parse_args()
@@ -51,12 +53,13 @@ def main() -> None:
 
     if batch_size == 1:
         scene = load_scene(scene_paths[0]) if scene_paths else None
-        renderer = RayTracer(args.width, args.height, scene=scene, device=args.device, intersection=args.intersection)
+        renderer = RayTracer(args.width, args.height, scene=scene, device=args.device,
+                             intersection=args.intersection, precision=args.precision)
     else:
         paths = scene_paths if len(scene_paths) > 1 else [scene_paths[0] if scene_paths else DEMO_SCENE_PATH] * batch_size
         scenes = tuple(load_scene(path) for path in paths)
         renderer = BatchedRayTracer(args.width, args.height, scenes=scenes,
-                                   device=args.device, intersection=args.intersection)
+                                   device=args.device, intersection=args.intersection, precision=args.precision)
     camera = renderer.camera()
     if args.benchmark:
         for _ in range(args.warmup):
@@ -69,13 +72,13 @@ def main() -> None:
         elapsed = time.perf_counter() - start
         rate = args.frames / elapsed
         if batch_size == 1:
-            print(f"{renderer.device} | {renderer.intersection} | {args.width}x{args.height} | {len(renderer.scene.triangles)} triangles")
+            print(f"{renderer.device} | {renderer.intersection} | {renderer.precision} | {args.width}x{args.height} | {len(renderer.scene.triangles)} triangles")
             print(f"{args.frames} frames in {elapsed:.6f} s: {rate:,.1f} FPS, "
                   f"{elapsed * 1000 / args.frames:.4f} ms/frame, "
                   f"{rate * args.width * args.height / 1e6:.2f} Mpixels/s")
         else:
             counts = ", ".join(str(len(scene.triangles)) for scene in renderer.scenes)
-            print(f"{renderer.device} | {renderer.intersection} | {args.width}x{args.height} | "
+            print(f"{renderer.device} | {renderer.intersection} | {renderer.precision} | {args.width}x{args.height} | "
                   f"batch size {batch_size} | triangles per scene: {counts}")
             print(f"{args.frames} batches in {elapsed:.6f} s: {rate:,.1f} batches/sec, "
                   f"{batch_size * rate:,.1f} images/sec, "

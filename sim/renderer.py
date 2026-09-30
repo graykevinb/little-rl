@@ -55,9 +55,14 @@ class RayTracer:
 
     def __init__(self, width: int = 128, height: int = 128,
                  scene: TriangleMesh | None = None,
-                 fov_degrees: float = 60.0, device: str | None = None, intersection: str = "auto"):
+                 fov_degrees: float = 60.0, device: str | None = None, intersection: str = "auto",
+                 precision: str = "fp32"):
         if width <= 0 or height <= 0 or not 0 < fov_degrees < 180:
             raise ValueError("Positive dimensions and 0 < FOV < 180 are required")
+        if precision not in ("fp32", "mixed-fp16"):
+            raise ValueError("precision must be fp32 or mixed-fp16")
+        self.precision = precision
+        self._shading_dtype = dtypes.float16 if precision == "mixed-fp16" else dtypes.float32
         self.width, self.height = width, height
         self.device = Device.canonicalize(device)
         self.intersection = _intersection_mode(self.device, intersection)
@@ -76,10 +81,10 @@ class RayTracer:
             smooth = Tensor([t.normals is not None for t in triangles], device=self.device, dtype=dtypes.bool)
             normals = Tensor([t.normals or ((0.0, 0.0, 0.0),) * 3 for t in triangles],
                              device=self.device, dtype=dtypes.float32)
-            self.normals = smooth.reshape(-1, 1, 1).where(normals, flat_normals.unsqueeze(1)).contiguous().realize()
-            self.colors = Tensor([t.color for t in triangles], device=self.device, dtype=dtypes.float32).realize()
+            self.normals = smooth.reshape(-1, 1, 1).where(normals, flat_normals.unsqueeze(1)).cast(self._shading_dtype).contiguous().realize()
+            self.colors = Tensor([t.color for t in triangles], device=self.device, dtype=self._shading_dtype).realize()
             self.checker_colors = Tensor([t.checker_color or t.color for t in triangles],
-                                         device=self.device, dtype=dtypes.float32).realize()
+                                         device=self.device, dtype=self._shading_dtype).realize()
             self.checker_scale = Tensor([t.checker_scale for t in triangles], device=self.device, dtype=dtypes.float32).realize()
         self.bvh = MetalBVH(self.scene, self.device) if self.intersection == "bvh" else None
 
@@ -127,7 +132,7 @@ class RayTracer:
             # Reference path: bound pairwise intermediates by ray tile size.
             tiles = [self._trace_rays(rays[start:start+1024], camera) for start in range(0, self.width*self.height, 1024)]
             rgb = Tensor.cat(*tiles, dim=0)
-        return (rgb.reshape(self.height, self.width, 3).clip(0, 1) * 255 + 0.5).cast(dtypes.uint8).contiguous().realize()
+        return (rgb.cast(dtypes.float32).reshape(self.height, self.width, 3).clip(0, 1) * 255 + 0.5).cast(dtypes.uint8).contiguous().realize()
 
     def _trace_rays(self, rays: Tensor, camera: Tensor) -> Tensor:
         direction = (rays.unsqueeze(-1) * camera[1:4].unsqueeze(0)).sum(axis=1)
@@ -162,7 +167,7 @@ class RayTracer:
 
     def _shade(self, direction: Tensor, origin: Tensor, hits: tuple[Tensor, Tensor, Tensor, Tensor] | None) -> Tensor:
         sky = (direction[:, 1] * 0.5 + 0.5).clip(0, 1)
-        background = Tensor.stack(0.18 + 0.22*sky, 0.25 + 0.30*sky, 0.38 + 0.42*sky, dim=-1)
+        background = Tensor.stack(0.18 + 0.22*sky, 0.25 + 0.30*sky, 0.38 + 0.42*sky, dim=-1).cast(self._shading_dtype)
         if hits is None:
             return background
         nearest, triangle_id, hit_u, hit_v = hits
@@ -170,9 +175,14 @@ class RayTracer:
         index = triangle_id.maximum(0)
 
         normals = self.normals[index]
-        normal = (normals[:, 0] * (1 - hit_u - hit_v).unsqueeze(1)
-                  + normals[:, 1] * hit_u.unsqueeze(1) + normals[:, 2] * hit_v.unsqueeze(1))
-        normal = normal * normal.square().sum(axis=-1, keepdim=True).maximum(1e-20).rsqrt()
+        # Geometric barycentrics stay FP32; only their shading weights are rounded.
+        weight0 = (1 - hit_u - hit_v).cast(self._shading_dtype).unsqueeze(1)
+        weight1, weight2 = (weight.cast(self._shading_dtype).unsqueeze(1) for weight in (hit_u, hit_v))
+        normal = normals[:, 0] * weight0 + normals[:, 1] * weight1 + normals[:, 2] * weight2
+        # The small-norm guard cannot be represented in FP16. Accumulate and
+        # normalize in FP32, then return to FP16 for lighting in mixed mode.
+        normal = normal.cast(dtypes.float32)
+        normal = (normal * normal.square().sum(axis=-1, keepdim=True).maximum(1e-20).rsqrt()).cast(self._shading_dtype)
         diffuse = (-0.4364357805*normal[:, 0] + 0.8728715609*normal[:, 1] + 0.2182178902*normal[:, 2]).clip(0, 1)
         position = origin + direction * nearest.unsqueeze(1)
         scale = self.checker_scale[index]
@@ -192,7 +202,7 @@ class BatchedRayTracer(RayTracer):
 
     def __init__(self, width: int = 128, height: int = 128, *,
                  scenes: Sequence[TriangleMesh], fov_degrees: float = 60.0,
-                 device: str | None = None, intersection: str = "auto"):
+                 device: str | None = None, intersection: str = "auto", precision: str = "fp32"):
         self.scenes = tuple(scenes)
         if not self.scenes or not all(isinstance(scene, TriangleMesh) for scene in self.scenes):
             raise ValueError("scenes must be a nonempty sequence of TriangleMesh values")
@@ -205,7 +215,7 @@ class BatchedRayTracer(RayTracer):
         # Share packing/shading conventions, but never build a BVH over the union:
         # the forest below preserves scene-local traversal even at identical coordinates.
         mesh = TriangleMesh(tuple(t for scene in self.scenes for t in scene.triangles))
-        super().__init__(width, height, mesh, fov_degrees, device, intersection="tensor")
+        super().__init__(width, height, mesh, fov_degrees, device, intersection="tensor", precision=precision)
         self.intersection = mode
         self.bvh = MetalBVH(self.scenes, self.device) if mode == "bvh" else None
 
@@ -248,5 +258,5 @@ class BatchedRayTracer(RayTracer):
                     hits = self._tensor_hits(direction, origin, start, stop) if scene.triangles else None
                     tiles.append(self._shade(direction, origin, hits))
             rgb = Tensor.cat(*tiles, dim=0)
-        return (rgb.reshape(self.batch_size, self.height, self.width, 3).clip(0, 1)
+        return (rgb.cast(dtypes.float32).reshape(self.batch_size, self.height, self.width, 3).clip(0, 1)
                 * 255 + 0.5).cast(dtypes.uint8).contiguous().realize()

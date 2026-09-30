@@ -152,6 +152,36 @@ uv run main.py --scene world-a.toml --scene world-b.toml --benchmark
 
 One descriptor (or the default demo) can be independently loaded `B` times with `--batch-size B`. Multiple `--scene` flags must match an explicitly supplied batch size. PNG output is a horizontal strip in scene order. `--frames` counts timed batches; the benchmark reports batches/sec, images/sec, ms/batch, and megapixels/sec across all members. It excludes readback/PNG encoding and includes final device synchronization.
 
+### Precision options
+
+Both renderers accept `precision="fp32"` (default) or `precision="mixed-fp16"`. Select explicitly per GPU; no automatic precision switching or silent fallback is performed.
+
+```sh
+uv run main.py --precision fp32 --batch-size 8 --benchmark
+uv run main.py --precision mixed-fp16 --batch-size 8 --benchmark
+uv run main.py --precision mixed-fp16 --output mixed.png
+```
+
+```python
+renderer = RayTracer(precision="mixed-fp16")
+batch = BatchedRayTracer(scenes=scenes, precision="mixed-fp16")
+```
+
+| Data/calculation | `fp32` | `mixed-fp16` |
+| --- | --- | --- |
+| Cameras, rays, geometry, BVH bounds, intersections, distances/barycentrics | FP32 | FP32 |
+| World hit positions, checker scales, checker `floor()`/selection | FP32 | FP32 |
+| Normal/material storage and gathered shading data | FP32 | FP16 |
+| Barycentric shading weights and normal interpolation | FP32 | FP16 |
+| Normal-length accumulation and normalization | FP32 | FP32 |
+| Normalized normals, diffuse lighting, material-color multiplication | FP32 | FP16 |
+| Sky gradient calculation / stored sky color | FP32 / FP32 | FP32 / FP16 |
+| Final RGB8 scaling/rounding | FP32 | FP32 |
+| Triangle/node IDs and output | int32 / RGB8 | int32 / RGB8 |
+
+Normal interpolation returns to FP32 before squaring, summing, and normalization: the `1e-20` small-norm guard would underflow in FP16. Geometry and checker arithmetic never use half precision, preserving large-world intersection and checker-cell decisions. Normal and material storage is halved, but geometry/hit buffers and the **48 KiB RGB8 image payload** are unchanged. Mixed mode is approximate shading, not an exact-output guarantee; use FP32 on devices with poor FP16 support/performance.
+
+
 
 ## Rendering / performance
 
@@ -192,7 +222,7 @@ Production queued-replay CLI smoke, including synchronization before/after the t
 
 These are later runs, not a new same-run comparison against the historical commit. Throughput varies with run conditions; these are fixed-camera observations on this machine, not portable performance guarantees.
 
-Verification: **38 regression tests** passed, covering scalar hit references, exact ties, overlapping independent worlds, ragged BVH forests, empty members/all-empty batches, scene-specific origins, material/checker lookup, batch ordering, camera-row isolation, saved frames, and camera-buffer updates on Metal and CPU. A three-scene full-resolution batch (674/94/0 triangles) matched separate Metal renderers byte-for-byte, including isolated camera changes and a saved GPU batch. A 1,200-batch timed replay preserved output, used one intersection dispatch and eight kernels per batch, and invoked Python tracing only twice during setup. Distinct-scene CLI strips were rendered and visually inspected on Metal and CPU; invalid size/count combinations failed with parser errors. Earlier queued scalar smoke verified 12,000 frames with at most 1,024 retained command buffers, and exercised profiling and `JIT=2`.
+Verification: **41 regression tests** passed, covering scalar hit references, exact ties, overlapping independent worlds, ragged BVH forests, empty members/all-empty batches, scene-specific origins, material/checker lookup, batch ordering, camera-row isolation, saved frames, and camera-buffer updates on Metal and CPU. Mixed precision additionally passed large-coordinate checker/intersection, zero-length interpolated-normal, and independent-batch camera-change regressions on Metal and CPU. A three-scene full-resolution FP32 batch (674/94/0 triangles) matched separate Metal renderers byte-for-byte. A 1,200-batch timed replay preserved output, used one intersection dispatch and eight kernels per batch, and invoked Python tracing only twice during setup. CLI strips and mixed-precision images were rendered and visually inspected on Metal and CPU. Earlier queued scalar smoke verified 12,000 frames with at most 1,024 retained command buffers, and exercised profiling and `JIT=2`.
 
 **Numerical boundary caveat:** the third smoke view had 43 CPU/BVH checker-edge pixel differences. Hit IDs matched and distances/barycentrics agreed within float32 rounding; positions lay within float32 rounding of integer checker coordinates. A one-ULP distance difference can change `floor()` and therefore select the other checker color. No checker snapping or extra tolerance was added to rendering.
 
@@ -210,4 +240,18 @@ Later `BEAM=2 JITBEAM=2` smoke measurements at **128×128 per image**, including
 | 3 | 674 / 94 / 0 | 1,200 | 4,489.5 | 13,468.6 | 0.2227 |
 
 Repeated-demo members have separate packed trees/geometry; the mixed workload additionally verifies different worlds and empty-scene handling. These are fixed-camera throughput observations, not per-image latency or guarantees for changing geometry.
+
+
+### Observed mixed-precision comparison
+
+Matched 128×128 demo workload with `BEAM=2 JITBEAM=2`, ten warmup renders, and three alternating-order synchronized runs of 500 frames/batches per precision. Medians include GPU completion and exclude compilation/readback:
+
+| Batch | FP32 images/sec | Mixed FP16 images/sec | Throughput gain |
+| ---: | ---: | ---: | ---: |
+| 1 | 5,684.6 | 5,926.3 | 4.3% |
+| 8 | 12,847.1 | 15,264.3 | 18.8% |
+
+Both modes captured eight kernels; three mixed-mode kernels used half buffers. Batch-8 normal storage fell from 194,112 to 97,056 bytes. The default demo differed in 99 of 49,152 RGB channels, with maximum error **1/255** and mean absolute error **0.0020 RGB8 levels**; two additional camera views had maximum errors of 1 and 0 levels. These sampled errors are not universal bounds for arbitrary meshes/normals.
+
+A separate mixed CLI run of 1,000 batch-8 iterations measured **15,076.7 images/sec / 0.5306 ms/batch**; the explicit FP32 CLI measured **12,679.9 images/sec / 0.6309 ms/batch**. Results vary by GPU and run conditions; FP32 remains the default.
 
