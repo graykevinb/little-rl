@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 import uuid
 
@@ -580,4 +581,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("Interrupted. Inspect controller status before resuming.", file=sys.stderr, flush=True)
+        raise SystemExit(130) from None

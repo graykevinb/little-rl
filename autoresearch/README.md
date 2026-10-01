@@ -50,6 +50,8 @@ Full repeated-batch JIT capture is mandatory **but does not stop research**. Run
 
 GPU telemetry uses actual `powermetrics` GPU active residency. This is a busy-time metric, **not shader occupancy**. The default collector is `sudo -n /usr/bin/powermetrics --samplers gpu_power -i 100 --buffer-size 1`; it never requests an interactive password or grants privileges. An operator must authorize a narrowly scoped collector before the unattended run. Do not run the entire omp controller as root. A collector failure is recorded as unavailable, never as invented utilization.
 
+The parser accepts both `GPU active residency` and macOS `GPU HW active residency`, extracting the overall percentage rather than per-frequency entries. Previously collected raw telemetry is retained, but completed result files are not silently rewritten when parsing changes.
+
 Successful completion requires all of:
 
 - Full-capture runtime evidence and Sol source approval on the accepted revision.
@@ -83,6 +85,8 @@ uv run python -m autoresearch.controller stop "operator requested stop"
 ```
 
 Select another independent run with global `--state /absolute/path`; select a config with global `--config PATH`. Full workload/model/statistical contract changes require a new run. A stopped/completed run is terminal; a paused/blocked run can resume. Interrupted candidate work, reviews and completed measurements are retained and reused; an interrupted queue experiment is logged as interrupted rather than promoted.
+
+To pause resumably, press Ctrl-C once and wait for cleanup. The CLI exits with code 130 without a traceback; controller state is blocked/resumable, active children are killed and waited for, and partial measurements remain an interrupted experiment rather than a valid comparison. Resuming preserves that finding; it does not automatically retry partial benchmark pairs. The explicit `stop` command is terminal and is not a pause.
 
 `run` prints an immediate run banner and each role/process phase to stderr, flushed even when redirected. Long operations emit local heartbeats every 15 seconds with elapsed time, PID and log size; these are process observations, not model calls or evidence of semantic progress. Regression and paired benchmark phases include their log paths. Silence from a print-mode model is visible as a waiting role rather than a silent controller.
 

@@ -254,7 +254,7 @@ class CaptureObserver:
 
 def parse_gpu_samples(text: str) -> list[float]:
     samples = []
-    for value in re.findall(r"GPU\s+active\s+residency\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*%", text, re.IGNORECASE):
+    for value in re.findall(r"GPU\s+(?:HW\s+)?active\s+residency\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*%", text, re.IGNORECASE):
         percent = float(value)
         if math.isfinite(percent) and 0 <= percent <= 100:
             samples.append(percent)
