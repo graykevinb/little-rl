@@ -296,6 +296,7 @@ class Queue:
         self.state.mkdir(parents=True, exist_ok=True)
         self.database = self.state / "queue.sqlite3"
         self._lock_fd = None
+        self.progress = None
         with self._connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS control (
@@ -523,10 +524,14 @@ class Queue:
             env["RL_ROBOT_GPU_LOCK_FD"] = str(self._lock_fd)
         else:
             env.pop("RL_ROBOT_GPU_LOCK_FD", None)
-        with log.open("wb") as handle:
+        operation = (self.progress.operation(f"experiment {experiment_id}: {log.stem}", log=log)
+                     if self.progress else contextlib.nullcontext())
+        with operation as progress, log.open("wb") as handle:
             process = subprocess.Popen(command, cwd=cwd, env=env, stdout=handle, stderr=subprocess.STDOUT,
                                        start_new_session=True, pass_fds=inherited)
             try:
+                if progress:
+                    progress.update(pid=process.pid)
                 self._set_child(experiment_id, process.pid)
                 _register_process(registry, process.pid)
                 deadline = time.monotonic() + timeout
@@ -739,8 +744,12 @@ class Queue:
 
     def run_one(self):
         self._reap_orphans()
+        if self.progress:
+            self.progress.event("Waiting for exclusive training/GPU lock")
         with gpu_lock() as lock_fd:
             self._lock_fd = lock_fd
+            if self.progress:
+                self.progress.event("Acquired exclusive training/GPU lock")
             try:
                 self._recover()
                 row = self._claim()

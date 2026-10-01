@@ -69,6 +69,9 @@ uv run python -m autoresearch.controller prepare
 # State and queue inspection: no model/GPU work.
 uv run python -m autoresearch.controller status
 
+# Machine-readable state, queue, owner liveness and per-role/process phases.
+uv run python -m autoresearch.controller status --json
+
 # EXPLICIT START: autonomous research until the completion policy is satisfied.
 uv run python -m autoresearch.controller run
 
@@ -80,6 +83,10 @@ uv run python -m autoresearch.controller stop "operator requested stop"
 ```
 
 Select another independent run with global `--state /absolute/path`; select a config with global `--config PATH`. Full workload/model/statistical contract changes require a new run. A stopped/completed run is terminal; a paused/blocked run can resume. Interrupted candidate work, reviews and completed measurements are retained and reused; an interrupted queue experiment is logged as interrupted rather than promoted.
+
+`run` prints an immediate run banner and each role/process phase to stderr, flushed even when redirected. Long operations emit local heartbeats every 15 seconds with elapsed time, PID and log size; these are process observations, not model calls or evidence of semantic progress. Regression and paired benchmark phases include their log paths. Silence from a print-mode model is visible as a waiting role rather than a silent controller.
+
+`status` is human-readable by default. It checks the controller lock, shows active/recent operations and resume guidance, and does not start work. A stale `running` record without a controller owner is reported as interrupted, not live. Use `status --json` for the structured interface. Raw model output remains in the linked log; a heartbeat does not imply that the model has produced tokens.
 
 The standalone queue CLI also supports `init`, `submit`, `work --once`, `status` and `stop`. Do not enqueue manual jobs in a controller-owned run: that controller owns its experiment ledger.
 
@@ -95,6 +102,7 @@ Default run folder: `autoresearch/results/` (runtime artifacts are Git-ignored, 
 - `observations/<id>/`: Luna interpretation and Sol review as separate JSON/report files.
 - `findings/`: rejected hypotheses/preflight findings with no fabricated timing claim.
 - `plans/`, `candidates/`, `sessions/`, `model-calls/`: traceable decisions and resumable contexts.
+- `progress/events.jsonl`, `progress/*.json`: local phase/heartbeat history and atomic per-operation snapshots, including interrupted work.
 
 Positive, negative, failed, cancelled and inconclusive results are all retained. Back up the runtime folder if results must survive machine loss; Git commits preserve candidate source, not ignored runtime evidence.
 

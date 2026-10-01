@@ -29,6 +29,7 @@
 - [Collision guard rejected a healthy episode count](findings/setup-collision-guard.md): corrected metric units, not training behavior.
 - [Exec changed process identity and stalled orphan recovery](findings/setup-orphan-recovery.md): replaced command-name identity with stable kernel birth identity and added an exec-transition regression.
 - [Nested GPU samples inflated observer prompts](findings/setup-bounded-ingestion.md): excluded raw per-run samples and retained aggregate statistics plus artifact references.
+- [Operator interrupted opaque controller execution](findings/controller-visibility.md): added visible phases, local heartbeats and owner-aware status. Subsequent infrastructure verification passed 39 tests and real subprocess visibility smokes without resuming research.
 
 ## Not yet measured
 

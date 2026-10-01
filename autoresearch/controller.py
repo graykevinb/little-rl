@@ -15,6 +15,7 @@ import time
 import uuid
 
 from autoresearch.queue import Queue
+from autoresearch.progress import Progress
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "autoresearch/config.json"
@@ -121,6 +122,8 @@ class Controller:
         self.path = self.directory / "controller.json"
         self.queue = Queue(ROOT, self.directory, self.config_path)
         self.state = json.loads(self.path.read_text()) if self.path.exists() else None
+        self.progress = Progress(self.directory)
+        self.queue.progress = self.progress
 
     def persist(self):
         save_json(self.path, self.state)
@@ -203,10 +206,12 @@ class Controller:
         (log_dir / (call_id + ".request.json")).write_text(request)
         output_path = log_dir / (call_id + ".log")
         env = dict(os.environ, OMP_RESEARCH_ROLE=role, PI_EDIT_VARIANT="hashline", PI_STRICT_EDIT_MODE="1")
-        with output_path.open("w+") as output:
+        label = f"{slot}: {payload.get('operation', 'implement hypothesis' if role == 'researcher' else 'interpret result')}"
+        with self.progress.operation(label, log=output_path) as progress, output_path.open("w+") as output:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output,
                                        stderr=subprocess.STDOUT, env=env, text=True, start_new_session=True)
             try:
+                progress.update(pid=process.pid)
                 process.stdin.write(request)
                 process.stdin.close()
                 deadline = time.monotonic() + self.config["model_timeout_seconds"] + 30
@@ -226,7 +231,7 @@ class Controller:
                     except subprocess.TimeoutExpired:
                         os.killpg(process.pid, signal.SIGKILL)
                         process.wait()
-        return parse_reply(text, required)
+            return parse_reply(text, required)
 
     def planning(self):
         return self.model("coordinator", "coordinator", Path(self.state["accepted_workspace"]),
@@ -331,7 +336,8 @@ class Controller:
             self.persist()
         result = self.queue.result(job_id)
         while result is None:
-            executed = self.queue.run_one()
+            with self.progress.operation(f"serialized experiment {job_id}"):
+                executed = self.queue.run_one()
             if executed is None:
                 raise RuntimeError("Submitted experiment is not runnable; inspect queue status")
             result = self.queue.result(job_id)
@@ -401,6 +407,9 @@ class Controller:
         if self.state["status"] in ("completed", "stopped") or self.stopped():
             raise ValueError("Run is terminal; prepare a new state directory")
         self.check_contract()
+        self.progress.recover()
+        self.progress.event(f"RUN {self.state['run_id']} | round {self.state['round']} | accepted {self.state['accepted_revision'][:12]}")
+        self.progress.event(f"Status: uv run python -m autoresearch.controller --state {self.directory} status")
         self.state["status"] = "running"
         self.state["stop_reason"] = None
         self.persist()
@@ -466,6 +475,7 @@ class Controller:
             raise
         finally:
             self.persist()
+            self.progress.event(f"RUN {self.state['status'].upper()} | {self.state.get('stop_reason') or 'round limit reached'}")
 
     def report(self):
         state = self.state
@@ -497,7 +507,8 @@ def main():
     prepare.add_argument("--baseline", default="HEAD")
     run = commands.add_parser("run", help="Explicitly start model research and serialized benchmarking")
     run.add_argument("--rounds", type=int, help="Pause after N rounds; not a successful completion")
-    commands.add_parser("status")
+    status = commands.add_parser("status", help="Show owner liveness, phases, logs and resume guidance")
+    status.add_argument("--json", action="store_true", help="Machine-readable controller, queue and progress state")
     stop = commands.add_parser("stop")
     stop.add_argument("reason")
     args = parser.parse_args()
@@ -517,7 +528,48 @@ def main():
                 pass  # The running owner observes STOP and writes terminal state.
         print("Stop requested; no new work will be admitted.")
     elif args.action == "status":
-        print(json.dumps({"controller": controller.state, "queue": controller.queue.status()}, indent=2))
+        with (controller.directory / "controller.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                owner_active = True
+            else:
+                owner_active = False
+                fcntl.flock(lock, fcntl.LOCK_UN)
+        jobs = controller.queue.status()
+        progress = controller.progress.snapshot(owner_active)
+        if args.json:
+            print(json.dumps({"controller": controller.state, "queue": jobs,
+                              "owner_active": owner_active, "progress": progress}, indent=2))
+        else:
+            state = controller.state
+            if not state:
+                print("Not prepared.")
+                return
+            effective = "interrupted" if state["status"] == "running" and not owner_active else state["status"]
+            print(f"State: {effective} | controller {'active' if owner_active else 'not running'} | round {state['round']}")
+            print(f"Accepted: {state['accepted_revision']}")
+            print(f"Experiments: {len(state['experiments'])} | pending candidates: {len(state['pending'])} | queue jobs: {len(jobs)}")
+            print(f"Gates: full capture={state['full_capture_verified']}, GPU telemetry={state['gpu_utilization_verified']}")
+            if state.get("stop_reason"):
+                print(f"Reason: {state['stop_reason']}")
+            for item in progress:
+                if item["status"] == "running":
+                    print(f"Active: {item['label']} | {item['elapsed_seconds']}s at {item['updated_at']} | PID {item.get('pid', '-')}")
+                    if item.get("log"):
+                        print(f"  Log: {item['log']} ({item.get('log_bytes', 0)} bytes)")
+            for item in progress[-3:]:
+                if item["status"] != "running":
+                    print(f"Last: {item['status']} — {item['label']} | {item['elapsed_seconds']}s")
+                    if item.get("log"):
+                        print(f"  Log: {item['log']}")
+            if not progress:
+                logs = sorted((controller.directory / "model-calls").glob("*.log"), key=lambda path: path.stat().st_mtime)
+                if logs:
+                    print(f"Last model log: {logs[-1]} ({logs[-1].stat().st_size} bytes)")
+            print(f"Report: {controller.directory / 'report.md'}")
+            if not owner_active and effective not in ("stopped", "completed") and not controller.stopped():
+                print(f"Resume (not started by status): uv run python -m autoresearch.controller --state {controller.directory} run")
     else:
         with controller.exclusive():
             if args.action == "prepare":
