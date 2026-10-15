@@ -1,21 +1,22 @@
 """Headless 64x64 grayscale CNN-LSTM actor-critic training on closed maze batches."""
 
 import argparse
+import json
 import math
 import os
 import signal
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import mkdtemp
 
-from tinygrad import Device, Tensor
+from tinygrad import Context, Device, Tensor, TinyJit
 from tinygrad.nn.state import get_state_dict, safe_save
 
 from interpret.client import RunLogger
 from sim.dynamics import MazeDynamics
 from sim.environments import MazeEnvironments
-from train.learner import ActorCritic, Learner
+from train.learner import ActorCritic, Learner, metric_destination
 from train.rollout import collect_rollout
 
 
@@ -64,6 +65,7 @@ class HeadlessTrainer:
                                             grid_height=config.grid_height, width=64, height=64,
                                             device=self.device, precision=config.simulator_precision)
         self.batches_trained = 0
+        self._metric_updates = {}
 
     def train_batch(self) -> Tensor:
         """Return [loss, policy_loss, value_loss, return, collisions, coverage]."""
@@ -71,16 +73,53 @@ class HeadlessTrainer:
         dynamics = MazeDynamics(batch.mazes, self.device)
         rollout = collect_rollout(batch, dynamics, self.learner, self.config.episode_length)
         losses = self.learner.update(rollout.observations, rollout.actions, rollout.rewards)
-        episode_return = rollout.rewards.sum(axis=0).mean()
-        collisions = rollout.collisions.float().mean()
-        coverage = dynamics.visited.float().mean()
-        metrics = Tensor.cat(losses, Tensor.stack(episode_return, collisions, coverage)).detach().realize()
+        with Context(DEV=self.device, TRAINING=0, TRACEMETA=0):
+            key = (rollout.rewards.shape, rollout.collisions.shape, dynamics.visited.shape)
+            if key not in self._metric_updates:
+                self._metric_updates[key] = TinyJit(self._reduce_metrics)
+            metrics = metric_destination(6, self.device)
+            self._metric_updates[key](losses, rollout.rewards, rollout.collisions, dynamics.visited, metrics)
         self.batches_trained += 1
         return metrics
+
+    def _reduce_metrics(self, losses: Tensor, rewards: Tensor, collisions: Tensor,
+                        visited: Tensor, destination: Tensor) -> None:
+        """Replay exact batch reductions and assembly into caller-owned storage."""
+        episode_return = rewards.sum(axis=0).mean()
+        collision_mean = collisions.float().mean()
+        coverage = visited.float().mean()
+        metrics = Tensor.cat(losses, Tensor.stack(episode_return, collision_mean, coverage)).detach()
+        destination.assign(metrics).realize()
 
     def save(self, path: str | Path) -> None:
         """Save inference weights; this is not an optimizer-resume checkpoint."""
         safe_save(get_state_dict(self.model), str(path))
+
+
+@dataclass
+class LoggedMetrics:
+    """Numerical health of sampled metrics, not the first failing optimizer update."""
+
+    samples: int = 0
+    nonfinite_samples: int = 0
+    first_finite_batch: int | None = None
+    last_finite_batch: int | None = None
+    first_nonfinite_batch: int | None = None
+    last_nonfinite_batch: int | None = None
+
+    def record(self, batch: int, values) -> None:
+        self.samples += 1
+        finite = all(math.isfinite(value) for value in values)
+        kind = "finite" if finite else "nonfinite"
+        if not finite:
+            self.nonfinite_samples += 1
+        if getattr(self, f"first_{kind}_batch") is None:
+            setattr(self, f"first_{kind}_batch", batch)
+        setattr(self, f"last_{kind}_batch", batch)
+
+    @property
+    def health(self) -> str:
+        return "nonfinite" if self.nonfinite_samples else "finite" if self.samples else "unobserved"
 
 
 def main() -> None:
@@ -108,6 +147,12 @@ def _run_cli() -> None:
     parser.add_argument("--device", help="tinygrad device; defaults to automatic selection (METAL on this Mac)")
     parser.add_argument("--save-every", type=int, default=10, metavar="N",
                         help="Save numbered model weights every N batches (default: %(default)s); always save final weights")
+    parser.add_argument("--checkpoint-dir", type=Path, help="Explicit empty checkpoint directory for this run")
+    parser.add_argument("--metrics-dir", type=Path, help="CSV/metadata directory; defaults to interpret/runs")
+    parser.add_argument("--result-file", type=Path,
+                        help="Atomic completion JSON outside weights; defaults to training-results/ID.json "
+                             "or CHECKPOINT_DIR/../training-result.json with --checkpoint-dir")
+    parser.add_argument("--run-name", help="Experiment label in metric metadata and the dashboard")
     parser.add_argument("--no-interpret", action="store_true",
                         help="Skip the interpret CSV and live dashboard")
     parser.add_argument("--interpret-url", default="http://127.0.0.1:8765",
@@ -123,10 +168,30 @@ def _run_cli() -> None:
                                 learning_rate=args.learning_rate, gamma=args.gamma, device=args.device)
     except ValueError as exc:
         parser.error(str(exc))
-    checkpoint_root = Path("checkpoints")
-    checkpoint_root.mkdir(exist_ok=True)
-    checkpoint_dir = Path(mkdtemp(prefix=time.strftime("%Y%m%dT%H%M%SZ-", time.gmtime()),
-                                 dir=checkpoint_root))
+    if args.checkpoint_dir is None:
+        checkpoint_root = Path("checkpoints")
+        checkpoint_root.mkdir(exist_ok=True)
+        checkpoint_dir = Path(mkdtemp(prefix=time.strftime("%Y%m%dT%H%M%SZ-", time.gmtime()),
+                                     dir=checkpoint_root))
+    else:
+        checkpoint_dir = args.checkpoint_dir
+        if checkpoint_dir.exists() and any(checkpoint_dir.iterdir()):
+            parser.error("--checkpoint-dir must be empty; existing weights will not be overwritten")
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    default_result_file = (checkpoint_dir.parent / "training-result.json" if args.checkpoint_dir is not None
+                           else Path("training-results") / f"{checkpoint_dir.name}.json")
+    result_file = args.result_file or default_result_file
+    if result_file.exists() or result_file.with_name(result_file.name + ".tmp").exists():
+        parser.error("--result-file must not exist; existing results will not be overwritten")
+    result_file.parent.mkdir(parents=True, exist_ok=True)
+    logged_metrics = LoggedMetrics()
+    failure = None
+
+    def record_failure(error):
+        nonlocal failure
+        if failure is None:
+            failure = error
+
     trainer = None
     logger = None
     stop_requested = False
@@ -148,10 +213,14 @@ def _run_cli() -> None:
         print(f"Checkpoints: {checkpoint_dir} | save every {args.save_every} batches", flush=True)
         if not args.no_interpret:
             logger = RunLogger(
-                name=f"maze {config.grid_width}x{config.grid_height} seed {config.seed}",
+                name=args.run_name or f"maze {config.grid_width}x{config.grid_height} seed {config.seed}",
+                runs_dir=args.metrics_dir,
                 server=args.interpret_url,
                 meta={
                     "seed": config.seed,
+                    "learning_rate": config.learning_rate,
+                    "gamma": config.gamma,
+                    "batches": args.batches,
                     "grid": f"{config.grid_width}x{config.grid_height}",
                     "batch_size": config.batch_size,
                     "episode_length": config.episode_length,
@@ -177,6 +246,7 @@ def _run_cli() -> None:
             if (index + 1) % args.log_every and index + 1 != args.batches and not stop_requested:
                 continue
             loss, policy, value, reward, collisions, coverage = metrics.tolist()
+            logged_metrics.record(trainer.batches_trained, (loss, policy, value, reward, collisions, coverage))
             elapsed = time.perf_counter() - started
             steps = config.batch_size * config.episode_length
             print(f"batch {index + 1}/{args.batches} | loss {loss:.5f} policy {policy:.5f} value {value:.5f} | "
@@ -189,18 +259,48 @@ def _run_cli() -> None:
                            cells_explored=coverage * config.grid_width * config.grid_height)
             pending_batches = 0
             started = time.perf_counter()
+    except BaseException as error:
+        record_failure(error)
+        raise
     finally:
         try:
             if trainer is not None:
                 path = checkpoint_dir / "final.safetensors"
                 trainer.save(path)
                 print(f"Saved final inference weights to {path}", flush=True)
+        except BaseException as error:
+            record_failure(error)
+            raise
         finally:
             try:
                 if logger is not None:
                     logger.close()
+            except BaseException as error:
+                record_failure(error)
+                raise
             finally:
-                signal.signal(signal.SIGINT, previous_sigint)
+                try:
+                    actual_batches = trainer.batches_trained if trainer is not None else 0
+                    steps_per_batch = config.batch_size * config.episode_length
+                    interrupted = stop_requested or isinstance(failure, KeyboardInterrupt)
+                    outcome = "interrupted" if interrupted else "failed" if failure is not None else "completed"
+                    result = {
+                        "schema_version": 1,
+                        "outcome": outcome,
+                        "budget_completed": actual_batches == args.batches,
+                        "requested_batches": args.batches,
+                        "requested_transitions": args.batches * steps_per_batch,
+                        "actual_batches": actual_batches,
+                        "actual_transitions": actual_batches * steps_per_batch,
+                        "numerical_health": logged_metrics.health,
+                        "logged_metrics": asdict(logged_metrics),
+                        "error": (str(failure) or type(failure).__name__) if failure is not None else None,
+                    }
+                    temporary = result_file.with_name(result_file.name + ".tmp")
+                    temporary.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+                    temporary.replace(result_file)
+                finally:
+                    signal.signal(signal.SIGINT, previous_sigint)
 
 
 if __name__ == "__main__":

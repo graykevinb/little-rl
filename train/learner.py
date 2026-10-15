@@ -1,8 +1,31 @@
 """Device-resident CNN-LSTM policy and terminal-episode recurrent A2C."""
 
 from tinygrad import Context, Device, Tensor, TinyJit, dtypes, nn
+from tinygrad.function import function
 from tinygrad.nn.optim import Adam
 from tinygrad.nn.state import get_parameters
+from tinygrad.uop.ops import UOp
+
+
+def _sigmoid_gradient(gradient: UOp, call: UOp) -> tuple[UOp]:
+    value = call.gettuple(0)
+    return (gradient * value * (1 - value),)
+
+
+def _tanh_gradient(gradient: UOp, call: UOp) -> tuple[UOp]:
+    value = call.gettuple(0)
+    return (gradient * (1 - value * value),)
+
+
+@function(grad_fxn=_sigmoid_gradient)
+def _stable_sigmoid(x: Tensor) -> Tensor:
+    """Unchanged forward; analytic backward avoids composed exp overflow."""
+    return x.sigmoid()
+
+
+@function(grad_fxn=_tanh_gradient)
+def _stable_tanh(x: Tensor) -> Tensor:
+    return x.tanh()
 
 
 class ActorCritic:
@@ -50,8 +73,8 @@ class ActorCritic:
                            == Tensor.arange(4).to(self.device)).float()
         inputs = Tensor.cat(features, action_features, previous_rewards.float().unsqueeze(-1), hidden, dim=-1)
         gates = self.memory(inputs).reshape(features.shape[0], 4, 256)
-        cell = gates[:, 1].sigmoid() * cell + gates[:, 0].sigmoid() * gates[:, 2].tanh()
-        hidden = gates[:, 3].sigmoid() * cell.tanh()
+        cell = _stable_sigmoid(gates[:, 1]) * cell + _stable_sigmoid(gates[:, 0]) * _stable_tanh(gates[:, 2])
+        hidden = _stable_sigmoid(gates[:, 3]) * _stable_tanh(cell)
         return self.policy(hidden), self.value(hidden).squeeze(-1), (hidden, cell)
 
     def __call__(self, observations: Tensor, state: tuple[Tensor, Tensor],
@@ -71,6 +94,19 @@ def discounted_returns(rewards: Tensor, gamma: float) -> Tensor:
     return Tensor.stack(*returns[::-1]).detach().realize()
 
 
+def metric_destination(size: int, device: str) -> Tensor:
+    """Allocate independently owned FP32 output storage without a fill kernel.
+
+    TinyJit parametrizes only allocated input buffers. empty().realize() alone
+    does not allocate this version's BUFFER UOp; an unbacked destination would
+    instead remain bound to capture-time storage. Allocation is host-side and
+    remains outside replay, but every metric write executes inside capture.
+    """
+    output = Tensor.empty(size, device=device, dtype=dtypes.float32)
+    output.uop.buffer.ensure_allocated()
+    return output
+
+
 class Learner:
     def __init__(self, model: ActorCritic, learning_rate: float = 3e-4, gamma: float = 0.99,
                  entropy_coefficient: float = 0.01, value_coefficient: float = 0.5):
@@ -81,7 +117,10 @@ class Learner:
         self.optimizer = Adam(get_parameters(model), lr=learning_rate, device=model.device)
 
         self._gradient_sums = [Tensor.zeros_like(parameter).realize() for parameter in self.optimizer.params]
-        self._apply = TinyJit(self._apply_gradients)
+        # A complete episode is the capture unit: returns, reset, all truncated
+        # backwards/commits and the single Adam step replay without Python graphs.
+        self._episode_updates = {}
+        self._rollout_episodes = {}
 
     def sample(self, observations: Tensor, state: tuple[Tensor, Tensor],
                previous_actions: Tensor, previous_rewards: Tensor) -> tuple[Tensor, tuple[Tensor, Tensor]]:
@@ -95,41 +134,60 @@ class Learner:
             return action, (hidden, cell)
 
     def update(self, observations: Tensor, actions: Tensor, rewards: Tensor) -> Tensor:
-        """Accumulate chunk gradients with fixed weights, then update once per episode."""
+        """Replay complete-episode learning; returned metrics own their storage."""
         episode_length, batch_size = rewards.shape
-        # tinygrad 0.14 appends backward trace metadata to reused graph nodes.
-        # Production learning needs no diagnostic traces; disable them locally
-        # so repeated eager unrolls do not accumulate metadata and slow down.
         with Context(DEV=self.model.device, TRAINING=1, TRACEMETA=0):
-            targets = discounted_returns(rewards, self.gamma)
-            state = self.model.initial_state(batch_size)
-            previous_actions = Tensor.cat(
-                Tensor.full((1, batch_size), -1, device=self.model.device, dtype=dtypes.int32),
-                actions[:-1].detach(), dim=0).realize()
-            previous_rewards = Tensor.cat(
-                Tensor.zeros(1, batch_size, device=self.model.device), rewards[:-1].detach(), dim=0).realize()
-            metrics = Tensor.zeros(3, device=self.model.device).realize()
-            Tensor.realize(*(total.assign(Tensor.zeros_like(total)) for total in self._gradient_sums))
-            for start in range(0, episode_length, 64):
-                end = min(start + 64, episode_length)
-                # Keep backward execution outside TinyJit: 64-step recurrent
-                # backward captures failed to finish in Metal smoke runs.
-                inputs = [tensor[start:end].detach() for tensor in
-                          (observations, actions, targets, previous_actions, previous_rewards)]
-                chunk_metrics, next_state, gradients = self._chunk_gradients(*inputs, state)
-                weight = (end - start) / episode_length
-                Tensor.realize(metrics.assign(metrics + chunk_metrics * weight),
-                               *(total.assign(total + gradient * weight)
-                                 for total, gradient in zip(self._gradient_sums, gradients)),
-                               *(current.assign(next_tensor) for current, next_tensor in zip(state, next_state)))
-            self._apply()
-            return metrics
+            key = (episode_length, batch_size)
+            if key not in self._episode_updates:
+                state = self.model.initial_state(batch_size)
+                metrics = Tensor.zeros(3, device=self.model.device).realize()
+                execute = TinyJit(lambda observations, actions, rewards, destination:
+                                  self._update_and_snapshot(observations, actions, rewards, state, metrics, destination))
+                self._episode_updates[key] = execute
+            destination = metric_destination(3, self.model.device)
+            self._episode_updates[key](observations, actions, rewards, destination)
+            # Ignore TinyJit's capture-time return; the caller owns this buffer.
+            return destination
+
+    def _update_and_snapshot(self, observations: Tensor, actions: Tensor, rewards: Tensor,
+                             state: tuple[Tensor, Tensor], metrics: Tensor, destination: Tensor) -> None:
+        result = self._update_episode(observations, actions, rewards, state, metrics)
+        destination.assign(result).realize()
+
+    def _update_episode(self, observations: Tensor, actions: Tensor, rewards: Tensor,
+                        state: tuple[Tensor, Tensor], metrics: Tensor) -> Tensor:
+        episode_length, batch_size = rewards.shape
+        targets = discounted_returns(rewards, self.gamma)
+        previous_actions = Tensor.cat(
+            Tensor.full((1, batch_size), -1, device=self.model.device, dtype=dtypes.int32),
+            actions[:-1].detach(), dim=0).realize()
+        previous_rewards = Tensor.cat(
+            Tensor.zeros(1, batch_size, device=self.model.device), rewards[:-1].detach(), dim=0).realize()
+        Tensor.realize(metrics.assign(Tensor.zeros_like(metrics)),
+                       *(tensor.assign(Tensor.zeros_like(tensor)) for tensor in state),
+                       *(total.assign(Tensor.zeros_like(total)) for total in self._gradient_sums))
+        for start in range(0, episode_length, 64):
+            end = min(start + 64, episode_length)
+            inputs = [tensor[start:end].detach() for tensor in
+                      (observations, actions, targets, previous_actions, previous_rewards)]
+            chunk_metrics, next_state, gradients = self._chunk_gradients(*inputs, state)
+            weight = (end - start) / episode_length
+            next_metrics = metrics + chunk_metrics * weight
+            next_gradients = [total + gradient * weight for total, gradient in zip(self._gradient_sums, gradients)]
+            # All reads of old persistent state must finish before any commit.
+            Tensor.realize(next_metrics, *next_gradients, *next_state)
+            Tensor.realize(metrics.assign(next_metrics),
+                           *(total.assign(gradient) for total, gradient in zip(self._gradient_sums, next_gradients)),
+                           *(current.assign(next_tensor) for current, next_tensor in zip(state, next_state)))
+        self._apply_gradients()
+        return metrics
 
     def _chunk_gradients(self, observations: Tensor, actions: Tensor, targets: Tensor,
                          previous_actions: Tensor, previous_rewards: Tensor, state: tuple[Tensor, Tensor]):
         """Time-ordered unroll with detached boundary state and device-resident gradients."""
         length, batch_size = actions.shape
         with Context(DEV=self.model.device, TRAINING=1):
+            state = tuple(tensor.detach() for tensor in state)
             self.optimizer.zero_grad()
             features = self.model.encode(observations.reshape(
                 length * batch_size, 1, 64, 64)).reshape(length, batch_size, 128)

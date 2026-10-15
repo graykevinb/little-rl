@@ -17,3 +17,14 @@
 - Full repeated-batch JIT capture is a mandatory completion gate, not a stopping trigger. Continue toward measured GPU utilization and an adequately measured plateau across bottlenecks.
 - Keep negative, failed and inconclusive findings. See `autoresearch/README.md` and the run's `report.md`.
 - Use only `autoresearch/*` branches for experiment/integration commits; never commit to or merge onto master.
+
+## Learning experiments
+
+- Overnight training is separate from autoresearch and must not launch model agents.
+- Use `train.experiments prepare` to write a plan without starting it; `run` starts the two sequential trials explicitly.
+- The approved comparison is 1e-4 versus 1e-5, at least 30M transitions each, with the same seed and production workload. Do not change architecture, precision, reward or movement semantics.
+- Checkpoints currently contain inference weights only. Interrupted/completed experiment plans must not be silently resumed or overwritten.
+- The optimized main checkout is on `autoresearch/overnight-training`; master contains the user's setup merge, not the accepted training optimizations.
+- Keep the approved custom metrics directory; completion must come from actual batch/transition counts, not finite-only CSV points.
+- Independent trial failures do not abort later trials; an operator/child interruption does. `run --pending-only` may explicitly start never-started trials but must never resume or overwrite existing trials.
+- Preserve sigmoid/tanh forward equations and use their exact analytic derivatives from bounded outputs in recurrent backward. Do not replace NaNs, clip gradients or change learning rates to conceal numerical failures.

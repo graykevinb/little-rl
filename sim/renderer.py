@@ -3,7 +3,7 @@
 import math
 from collections.abc import Sequence
 
-from tinygrad import Device, Tensor, TinyJit, dtypes
+from tinygrad import Context, Device, Tensor, TinyJit, dtypes
 
 from sim.bvh import MetalBVH
 from sim.scene import TriangleMesh, Vec3, demo_scene
@@ -44,6 +44,52 @@ def _intersection_mode(device: str, mode: str) -> str:
     return mode
 
 
+_geometry_preparations = {}
+_ray_preparations = {}
+
+
+def _preparation_destination(shape, dtype, device):
+    """Own and allocate writable storage before TinyJit input preparation."""
+    destination = Tensor.empty(*shape, dtype=dtype, device=device)
+    destination.uop.buffer.ensure_allocated()
+    return destination
+
+
+def _execute_preparation(execute, inputs, destinations):
+    # Match rollout's concrete-public-buffer convention. Restoring wrappers
+    # after capture's alias rewrites does not copy or initialize device data.
+    identities = tuple(tensor.uop for tensor in destinations)
+    execute(*inputs, *destinations)
+    for tensor, identity in zip(destinations, identities, strict=True):
+        tensor.uop = identity
+
+
+def _prepare_geometry(vertices, smooth, vertex_normals, v0, e1, e2, det_epsilon, normals):
+    """Original FP32 geometry calculations, with the same realization boundaries."""
+    # Destinations already own contiguous storage; no intermediate copies.
+    v0.assign(vertices[:, 0]).realize()
+    e1.assign(vertices[:, 1] - v0).realize()
+    e2.assign(vertices[:, 2] - v0).realize()
+    face_normals = _cross_tensor(e1, e2)
+    area = face_normals.square().sum(axis=-1).sqrt()
+    det_epsilon.assign(area * 1e-8).realize()
+    flat_normals = face_normals / area.unsqueeze(-1)
+    normals.assign(smooth.reshape(-1, 1, 1).where(
+        vertex_normals, flat_normals.unsqueeze(1)).cast(normals.dtype)).realize()
+
+
+def _prepare_rays(parameters, destination):
+    """Original pixel-center FP32 arithmetic; FOV constants are current inputs."""
+    height, width = destination.shape[:2]
+    factor, offset, scale = parameters[0], parameters[1], parameters[2]
+    x = ((Tensor.arange(width, dtype=dtypes.float32).to(destination.device) + 0.5)
+         * factor - offset).reshape(1, width).expand(height, width)
+    y = (scale - (Tensor.arange(height, dtype=dtypes.float32).to(destination.device) + 0.5)
+         * factor).reshape(height, 1).expand(height, width)
+    inv_length = (x*x + y*y + 1).rsqrt()
+    destination.assign(Tensor.stack(x * inv_length, y * inv_length, inv_length, dim=-1).cast(dtypes.float32)).realize()
+
+
 class RayTracer:
     """JIT-replayed triangle renderer; only the Metal BVH hit query is custom.
 
@@ -51,6 +97,11 @@ class RayTracer:
     render() returns a realized (height, width, 3) uint8 device tensor. JIT replay
     reuses its output storage: consume or clone it before the next render. One
     instance is not reentrant. Host transfer is explicit via tensor.data().
+
+    Geometry-derived buffers and rays use shared structural preparation captures
+    with independently owned destinations. Raw geometry/material/FOV staging,
+    CPU BVH construction, allocation and camera uploads remain outside capture.
+    Shared preparation executions are not reentrant.
     """
 
     def __init__(self, width: int = 128, height: int = 128,
@@ -71,32 +122,37 @@ class RayTracer:
             triangles = self.scene.triangles
             vertices = Tensor([(t.v0, t.v1, t.v2) for t in triangles],
                               device=self.device, dtype=dtypes.float32).realize()
-            self.v0 = vertices[:, 0].contiguous().realize()
-            self.e1 = (vertices[:, 1] - self.v0).contiguous().realize()
-            self.e2 = (vertices[:, 2] - self.v0).contiguous().realize()
-            face_normals = _cross_tensor(self.e1, self.e2)
-            area = face_normals.square().sum(axis=-1).sqrt()
-            self.det_epsilon = (area * 1e-8).realize()
-            flat_normals = face_normals / area.unsqueeze(-1)
-            smooth = Tensor([t.normals is not None for t in triangles], device=self.device, dtype=dtypes.bool)
+            smooth = Tensor([t.normals is not None for t in triangles], device=self.device, dtype=dtypes.bool).realize()
             normals = Tensor([t.normals or ((0.0, 0.0, 0.0),) * 3 for t in triangles],
-                             device=self.device, dtype=dtypes.float32)
-            self.normals = smooth.reshape(-1, 1, 1).where(normals, flat_normals.unsqueeze(1)).cast(self._shading_dtype).contiguous().realize()
+                             device=self.device, dtype=dtypes.float32).realize()
+            count = len(triangles)
+            self.v0, self.e1, self.e2 = tuple(
+                _preparation_destination((count, 3), dtypes.float32, self.device) for _ in range(3))
+            self.det_epsilon = _preparation_destination((count,), dtypes.float32, self.device)
+            self.normals = _preparation_destination((count, 3, 3), self._shading_dtype, self.device)
+            key = (self.device, count, self._shading_dtype)
+            with Context(DEV=self.device, TRAINING=0, TRACEMETA=0):
+                if key not in _geometry_preparations:
+                    _geometry_preparations[key] = TinyJit(_prepare_geometry)
+                _execute_preparation(_geometry_preparations[key], (vertices, smooth, normals),
+                                     (self.v0, self.e1, self.e2, self.det_epsilon, self.normals))
             self.colors = Tensor([t.color for t in triangles], device=self.device, dtype=self._shading_dtype).realize()
             self.checker_colors = Tensor([t.checker_color or t.color for t in triangles],
                                          device=self.device, dtype=self._shading_dtype).realize()
             self.checker_scale = Tensor([t.checker_scale for t in triangles], device=self.device, dtype=dtypes.float32).realize()
         self.bvh = MetalBVH(self.scene, self.device) if self.intersection == "bvh" else None
 
-        # Pixel-center pinhole rays. Normalize once, not on every frame.
+        # Preserve the original host-computed scalar constants before FP32
+        # staging; computing these from a rounded device scale changes rounding.
         scale = math.tan(math.radians(fov_degrees) / 2)
-        x = ((Tensor.arange(width, dtype=dtypes.float32).to(self.device) + 0.5)
-             * (2 * scale / height) - scale * width / height).reshape(1, width).expand(height, width)
-        y = (scale - (Tensor.arange(height, dtype=dtypes.float32).to(self.device) + 0.5)
-             * (2 * scale / height)).reshape(height, 1).expand(height, width)
-        inv_length = (x*x + y*y + 1).rsqrt()
-        # Materialize pinhole rays once, including constant graphs at 1x1.
-        self.rays = Tensor.stack(x * inv_length, y * inv_length, inv_length, dim=-1).cast(dtypes.float32).clone(self.device).realize()
+        parameters = Tensor([2 * scale / height, scale * width / height, scale],
+                            device=self.device, dtype=dtypes.float32).realize()
+        self.rays = _preparation_destination((height, width, 3), dtypes.float32, self.device)
+        key = (self.device, width, height)
+        with Context(DEV=self.device, TRAINING=0, TRACEMETA=0):
+            if key not in _ray_preparations:
+                _ray_preparations[key] = TinyJit(_prepare_rays)
+            _execute_preparation(_ray_preparations[key], (parameters,), (self.rays,))
         self._render = TinyJit(self._trace)
 
     def camera(self, eye: Vec3 = (3.2, 2.2, 4.0), target: Vec3 = (0.0, 0.6, 0.0),

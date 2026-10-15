@@ -9,3 +9,5 @@ interpret/runs/*.tmp
 checkpoints/
 autoresearch/results/
 autoresearch/verification/
+training-runs/
+training-results/

@@ -219,13 +219,14 @@ There is no pixel readback, image encoding, resize, or CPU physics in a rollout.
 The CLI reads six aggregate metrics at episode boundaries, every `--log-every N`
 batches (default 1), and always after the final batch. Checkpoint writing also transfers weights.
 
-The CLI always saves a final model, including on **Ctrl-C**. Each invocation creates
-a unique `checkpoints/<UTC timestamp>-<unique suffix>/` directory and prints its
-location. `--save-every N` saves `batch-000010.safetensors`, etc., after every N
-completed optimizer updates; it defaults to **10** and requires a positive integer.
-Use `--save-every 1` for every batch or `--save-every 2` for every other batch.
-Saving is independent of `--log-every` and `--no-interpret`. Checkpoint I/O is
-included in the reported training throughput.
+The CLI always saves a final model, including on **Ctrl-C**. By default each invocation
+creates a unique `checkpoints/<UTC timestamp>-<unique suffix>/` directory and prints
+its location. `--checkpoint-dir PATH` instead uses an explicit empty directory;
+existing artifacts are never overwritten. `--save-every N` saves numbered weights
+after every N completed optimizer updates; it defaults to **10** and must be positive.
+Saving is independent of `--log-every` and `--no-interpret`, and its I/O is included
+in reported throughput. `--metrics-dir PATH` selects the CSV/metadata directory;
+`--run-name NAME` labels the experiment. Metadata includes learning rate and gamma.
 
 `final.safetensors` is saved at normal completion even when the final batch is not
 a save boundary. Ctrl-C requests shutdown at the next batch boundary: the current
@@ -235,6 +236,77 @@ repeated Ctrl-C requests do not abort the final save. If interrupted during
 initialization, initialization finishes and the initial model is saved without
 starting a training batch. The previous `--checkpoint` CLI option is removed.
 These files contain model weights, not optimizer-resume state.
+
+Each CLI invocation also writes an atomic completion JSON outside the weights
+directory: `training-results/CHECKPOINT_ID.json` by default, or
+`CHECKPOINT_DIR/../training-result.json` with `--checkpoint-dir`.
+`--result-file PATH` overrides that location. It records:
+actual/requested batches and transitions, completion/interruption/failure, and the
+numerical health of **sampled metrics**.
+First/last non-finite logged batches describe the logging cadence, not the exact
+first corrupting optimizer update. The dashboard skips non-finite CSV points,
+so the last plotted step is not a training-completion counter.
+
+**Overnight learning-rate comparison.** The prepared schedule runs fresh policies at
+`1e-4` then `1e-5`, with the same seed 42, 8x8 mazes, batch 8, 256-step episodes,
+64x64 observations, FP32, METAL, `JIT=2` and `JITBEAM=2`. Each trial performs
+14,649 optimizer updates / **30,001,152 transitions**, rounding the 30M target up
+to a complete batch. Checkpoints are saved every 500 updates / 1,024,000 transitions,
+plus final weights; metrics are logged every 10 updates and at completion.
+
+```sh
+uv run python -m train.experiments prepare  # once; does not start training
+caffeinate -i uv run python -m train.experiments run
+uv run python -m train.experiments status
+# Optional dashboard for both learning curves; use a separate terminal:
+uv run python -m interpret.server --runs training-runs/overnight-lr-comparison/metrics
+```
+
+The default artifact root is `training-runs/overnight-lr-comparison/`: `manifest.json`
+records the source revision, configuration and trial outcomes; each `lr-*` directory
+contains `train.log` and `checkpoints/`; both CSV curves and metadata share `metrics/`.
+Pass `--state PATH` before the subcommand to prepare another comparison. Existing
+plans/results cannot be replaced or rerun. Trials use isolated processes and the
+same machine-wide training lock; no autoresearch or model agents are launched.
+Ctrl-C finishes the current batch, saves final weights and prevents the next trial.
+Runtime failure or incomplete work in one trial is recorded without skipping the
+next independent trial. A full budget with non-finite sampled metrics is marked
+`completed-but-nonfinite`, not healthy and not incomplete. Operator/child interruption
+still stops the schedule. These are model-only checkpoints, not exact optimizer-resume snapshots.
+Compare returns, explored cells and collisions; training loss alone does not prove
+convergence or generalization. The duration is step-budgeted, not capped at 10 hours.
+
+To run only never-started pending trials after a failed/interrupted schedule:
+
+```sh
+caffeinate -i uv run python -m train.experiments run --pending-only
+```
+
+This preserves every previous verdict, log and checkpoint and never resumes a
+partially trained model. The command's exit status describes newly attempted trials;
+historical failures remain in the manifest. Newly started trials record their own
+source revision. If the implementation changed between trials, do not present the
+old/new pair as a strictly same-implementation learning-rate comparison.
+
+The LSTM retains the original sigmoid/tanh forward expressions and uses their exact
+analytic derivatives, `s*(1-s)` and `1-t*t`, from bounded forward outputs. This avoids
+overflow intermediates in composed backward:
+the old recurrent expression reproducibly produced NaN gradients with finite
+gate inputs and a saturated cell of -50, despite finite forward output. Tests
+check normal/saturated recurrent values and gradients against analytic LSTM math.
+This is not clipping, a learning-rate change or replacement of non-finite values.
+It fixes the reproduced case; the exact trigger of the original overnight incident
+cannot be established from model-only checkpoints and ten-batch metric samples.
+
+An initial sign-split formulation passed CPU checks but was discarded after the
+production Metal JIT/autotuning verification timed out at 900 seconds; the retained
+implementation uses compact analytic backward rules instead. Verification artifacts
+remain under `training-runs/verification/`.
+The compact version completed a six-batch Metal smoke at the production workload
+(8x8 maze, 8 environments, 256 steps, FP32, `JIT=2 JITBEAM=2`), including capture and
+repeated replay, with finite sampled metrics. The saturated-cell gradient check also
+passed on Metal. These bounded checks do not establish long-run numerical stability.
+
 
 The visual encoder has three ReLU convolutions (16/32/32 channels, kernels 8/4/3,
 strides 4/2/1) and a 128-unit ReLU projection. Its output is concatenated with the
@@ -270,15 +342,15 @@ Precision switches are independent; both default to FP32:
 - `--mixed-precision-training` uses FP16 CNN encoder compute; the LSTM, output heads,
   master weights, Adam state, logits, values and losses remain FP32, with fixed loss scaling of 128.
 
-One TinyJit captures camera construction, rendering, luminance, recurrent inference,
-categorical sampling, motion and persistent state commits together. Metal uses the renderer's existing
-fixed-binding queued replay path, without a per-step device wait. Episode storage
-copies remain outside capture to preserve reused outputs. Recurrent backward
-chunks execute without TinyJit capture, reusing tinygrad's compiled kernels;
-capturing a 64-step backward graph failed to complete in Metal smoke runs.
-The optimizer step has its own capture. Logging stays outside capture.
-New maze geometry still requires capture at each episode batch, and replacement
-synchronizes the old renderer before releasing its resources.
+Persistent TinyJit captures the complete compatible episode rollout: camera
+construction, rendering, luminance, recurrent inference, categorical sampling,
+motion, recurrent resets and rollout-storage copies. Fresh world inputs are rebound
+to the cached execution. A separate persistent capture covers full-episode targets,
+all truncated backward chunks, accumulated gradients, the Adam step and metric
+snapshots. Metal uses queued replay without a per-step device wait. Logging and
+checkpoint I/O remain outside capture. Host maze/BVH construction, input staging,
+padding and output allocation remain outside these captures: this is not yet
+complete whole-batch JIT capture.
 
 Model construction, policy sampling and learning locally disable tinygrad's
 diagnostic op metadata (`TRACEMETA=0`). In tinygrad 0.14, eager backward appends
@@ -327,15 +399,17 @@ new environment batch; fully explored mazes continue until the episode ends.
 Rollout buffers preserve observations/actions/rewards before JIT storage is reused.
 
 ```python
+from autoresearch.benchmark import training_lock
 from train.main import HeadlessTrainer, TrainingConfig
 
-trainer = HeadlessTrainer(TrainingConfig(
-    seed=42, grid_width=8, grid_height=8, batch_size=16, episode_length=256, device="METAL",
-    simulator_precision="mixed-fp16", mixed_precision_training=True,
-))
-metrics = trainer.train_batch()  # GPU [loss, policy_loss, value_loss, return, collisions, coverage]
-metrics = trainer.train_batch()  # new mazes, same network and optimizer
-trainer.save("policy.safetensors")  # inference weights, not optimizer-resume state
+with training_lock():
+    trainer = HeadlessTrainer(TrainingConfig(
+        seed=42, grid_width=8, grid_height=8, batch_size=16, episode_length=256, device="METAL",
+        simulator_precision="mixed-fp16", mixed_precision_training=True,
+    ))
+    metrics = trainer.train_batch()  # GPU [loss, policy_loss, value_loss, return, collisions, coverage]
+    metrics = trainer.train_batch()  # new mazes, same network and optimizer
+    trainer.save("policy.safetensors")  # inference weights, not optimizer-resume state
 ```
 
 Printed return/collisions are per-agent batch means; coverage includes the spawn
