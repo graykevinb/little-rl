@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from tinygrad import Tensor
 
 from sim.maze import Maze, MazeGenerator
-from sim.renderer import BatchedRayTracer
+from sim.renderer import RayTracer
 
 
 @dataclass(frozen=True)
@@ -17,7 +17,7 @@ class MazeBatch:
     """
 
     mazes: tuple[Maze, ...]
-    renderer: BatchedRayTracer
+    renderer: RayTracer
     cameras: Tensor
 
     def render(self, cameras: Tensor | None = None) -> Tensor:
@@ -52,7 +52,7 @@ class MazeEnvironments:
         mazes = self.generator.next_batch(batch_size)
         if self.current is not None:
             self.current.renderer.synchronize()
-        renderer = BatchedRayTracer(scenes=tuple(maze.scene for maze in mazes), **self._renderer_options)
+        renderer = RayTracer(scenes=tuple(maze.scene for maze in mazes), **self._renderer_options)
         cameras = renderer.camera(eyes=tuple(maze.spawn_eye for maze in mazes),
                                   targets=tuple(maze.spawn_target for maze in mazes))
         batch = MazeBatch(mazes, renderer, cameras)

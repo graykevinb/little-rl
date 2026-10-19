@@ -2,7 +2,7 @@ import unittest
 
 from tinygrad import Device
 
-from sim.renderer import BatchedRayTracer, RayTracer
+from sim.renderer import RayTracer
 from sim.scene import Triangle, TriangleMesh
 
 
@@ -23,9 +23,9 @@ class PrecisionTests(unittest.TestCase):
             with self.subTest(device=device):
                 pixels = []
                 for precision in ("fp32", "mixed-fp16"):
-                    r = RayTracer(1, 1, scene=large_checker(), device=device,
+                    r = RayTracer(1, 1, scenes=(large_checker(),), device=device,
                                   intersection=intersection, precision=precision)
-                    camera = r.camera((99996.0, 1.0, 3.0), (99996.0, 1.0, 0.0))
+                    camera = r.camera(((99996.0, 1.0, 3.0),), ((99996.0, 1.0, 0.0),))
                     for _ in range(4):
                         image = r.render(camera)
                     pixels.append(image.data().tobytes())
@@ -38,9 +38,9 @@ class PrecisionTests(unittest.TestCase):
                             (1.0, 0.0, 0.0), normals=((1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (-1.0, 0.0, 0.0)))
         for device, intersection in backends():
             with self.subTest(device=device):
-                r = RayTracer(1, 1, scene=TriangleMesh((triangle,)), device=device,
+                r = RayTracer(1, 1, scenes=(TriangleMesh((triangle,)),), device=device,
                               intersection=intersection, precision="mixed-fp16")
-                camera = r.camera((0.0, 0.0, 3.0), (0.0, 0.0, 0.0))
+                camera = r.camera(((0.0, 0.0, 3.0),), ((0.0, 0.0, 0.0),))
                 for _ in range(4):
                     self.assertEqual(r.render(camera).data().tobytes(), bytes((51, 0, 0)))
 
@@ -51,14 +51,14 @@ class PrecisionTests(unittest.TestCase):
         targets = ((99996.0, 1.0, 0.0), (0.0, 1.0, 0.0), (0.0, 1.0, 0.0))
         for device, intersection in backends():
             with self.subTest(device=device):
-                r = BatchedRayTracer(1, 1, scenes=scenes, device=device,
+                r = RayTracer(1, 1, scenes=scenes, device=device,
                                      intersection=intersection, precision="mixed-fp16")
                 camera = r.camera(eyes, targets)
                 expected = []
                 for scene, eye, target in zip(scenes, eyes, targets):
-                    single = RayTracer(1, 1, scene=scene, device=device,
+                    single = RayTracer(1, 1, scenes=(scene,), device=device,
                                        intersection=intersection, precision="mixed-fp16")
-                    expected.extend(single.render(single.camera(eye, target)).data().tobytes())
+                    expected.extend(single.render(single.camera((eye,), (target,))).data().tobytes())
                 for _ in range(4):
                     self.assertEqual(r.render(camera).data().tobytes(), bytes(expected))
                 changed = r.camera(eyes, (*targets[:2], (0.0, 1.0, 4.0)))

@@ -81,16 +81,16 @@ from sim.renderer import RayTracer
 from sim.scene import demo_scene
 
 mesh = demo_scene()
-renderer = RayTracer(scene=mesh)
-camera = renderer.camera(eye=(3.2, 2.2, 4.0), target=(0.0, 0.6, 0.0))
-image = renderer.render(camera)  # realized uint8 Tensor: (128, 128, 3)
+renderer = RayTracer(scenes=(mesh,))
+camera = renderer.camera(eyes=[(3.2, 2.2, 4.0)], targets=[(0.0, 0.6, 0.0)])
+image = renderer.render(camera)  # realized uint8 Tensor: (1, 128, 128, 3)
 # Keep image on the device for subsequent tinygrad operations.
 pixels = image.data().tobytes()  # explicit synchronized CPU readback
 ```
 
 `lower_scene(descriptor)` accepts an in-memory Python dictionary. `Triangle` and `TriangleMesh` in `sim.scene` allow direct mesh construction; direct callers must supply valid triangle/material data and unit vertex normals when present.
 
-`camera()` creates a realized float32 `(4, 3)` tensor containing eye/right/up/forward. Camera values are dynamic JIT inputs: new cameras do not require rebuilding the renderer. Scene geometry, resolution, and FOV are fixed at construction. `render()` enqueues device work; use `synchronize()` when timing completion.
+`RayTracer` always renders a batch, including a single scene. `camera()` creates a realized float32 `(B, 4, 3)` tensor containing eye/right/up/forward for each member. Camera values are dynamic JIT inputs: new cameras do not require rebuilding the renderer. Scene geometry, batch size, resolution, and FOV are fixed at construction. `render()` enqueues device work; use `synchronize()` when timing completion.
 
 On the Metal BVH path, `sim/metal_replay.py` queues the existing captured graph without a per-frame CPU wait when input bindings are unchanged. Switching camera buffers waits for the last use before rebinding the indirect-command buffer. GPU updates to an existing camera buffer remain ordered with rendering on the same device queue. New CPU camera uploads and image readback can still synchronize through tinygrad; fixed-camera throughput is not a changing-camera latency guarantee.
 
@@ -102,10 +102,10 @@ Retained command buffers are capped at 1,024; hitting the cap synchronizes and r
 
 ### Independent scene batches
 
-`BatchedRayTracer` accepts a nonempty sequence of independent `TriangleMesh` values. Each scene owns its geometry, materials, BVH root/range, and camera. World coordinates may overlap: rays cannot intersect another batch member. Triangle counts may differ, including empty scenes; geometry is packed without padding to the largest scene.
+`RayTracer` accepts a nonempty sequence of independent `TriangleMesh` values via `scenes=`. Each scene owns its geometry, materials, BVH root/range, and camera. World coordinates may overlap: rays cannot intersect another batch member. Triangle counts may differ, including empty scenes; geometry is packed without padding to the largest scene.
 
 ```python
-from sim.renderer import BatchedRayTracer
+from sim.renderer import RayTracer
 from sim.scene import demo_scene, lower_scene
 
 scenes = [
@@ -116,7 +116,7 @@ scenes = [
                    "size": [2.0, 2.0, 2.0], "material": "red"}],
     }),
 ]
-renderer = BatchedRayTracer(scenes=scenes)
+renderer = RayTracer(scenes=scenes)
 cameras = renderer.camera(
     eyes=[(3.2, 2.2, 4.0), (0.0, 1.0, 3.0)],
     targets=[(0.0, 0.6, 0.0), (0.0, 1.0, 0.0)],
@@ -124,7 +124,7 @@ cameras = renderer.camera(
 images = renderer.render(cameras)  # RGB8 Tensor: (2, 128, 128, 3)
 ```
 
-`camera(eyes=None, targets=None, ups=None)` uploads float32 `(B, 4, 3)` frames; each supplied sequence must have exactly `B` vectors. Defaults match the single-scene camera. Updating or replacing the camera tensor does not rebuild geometry. Batch size, scene geometry, image dimensions, and FOV are fixed at construction; resolution and FOV are shared across members. Output lifetime and queued-replay synchronization rules above apply to the whole batch. Batch size one retains the leading batch axis.
+`camera(eyes=None, targets=None, ups=None)` uploads float32 `(B, 4, 3)` frames; each supplied sequence must have exactly `B` vectors. Defaults use eye `(3.2, 2.2, 4.0)`, target `(0.0, 0.6, 0.0)`, and up `(0.0, 1.0, 0.0)` for every member. Updating or replacing the camera tensor does not rebuild geometry. Resolution and FOV are shared across members. Output lifetime and queued-replay synchronization rules above apply to the whole batch. Batch size one retains the leading batch axis; there is no separate unbatched renderer or camera API.
 
 Metal computes all rays and shading with Tensor operations and traces a packed forest in **one intersection dispatch**, not one render call per scene. Scene-specific node ranges and triangle-prefix offsets isolate intersections and material/normal lookup. CPU/`intersection="tensor"` builds scene-local, 1,024-ray tiles into a single captured graph; Python scene loops run during setup/capture, not JIT replay.
 
@@ -503,7 +503,7 @@ Verification: 41 renderer regressions passed. Native desktop smoke checks exerci
 
 ### Precision options
 
-Both renderers accept `precision="fp32"` (default) or `precision="mixed-fp16"`. Select explicitly per GPU; no automatic precision switching or silent fallback is performed.
+`RayTracer` accepts `precision="fp32"` (default) or `precision="mixed-fp16"`. Select explicitly per GPU; no automatic precision switching or silent fallback is performed.
 
 ```sh
 uv run main.py --precision fp32 --batch-size 8 --benchmark
@@ -512,8 +512,7 @@ uv run main.py --precision mixed-fp16 --output mixed.png
 ```
 
 ```python
-renderer = RayTracer(precision="mixed-fp16")
-batch = BatchedRayTracer(scenes=scenes, precision="mixed-fp16")
+renderer = RayTracer(scenes=scenes, precision="mixed-fp16")
 ```
 
 | Data/calculation | `fp32` | `mixed-fp16` |

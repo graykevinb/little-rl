@@ -43,7 +43,7 @@ class _EpisodeRollout:
 
     @classmethod
     def world_inputs(cls, renderer, dynamics):
-        fields = cls._render_fields if renderer.scene.triangles else ("rays",)
+        fields = cls._render_fields if renderer._triangle_offsets[-1] else ("rays",)
         tensors = [getattr(renderer, name) for name in fields]
         tensors.extend((dynamics._walls, dynamics._eye_height))
         if renderer.bvh is not None:
@@ -64,7 +64,7 @@ class _EpisodeRollout:
         del self.dynamics._camera_frame
         if renderer.bvh is not None:
             self.renderer.bvh = copy(renderer.bvh)
-        fields = self._render_fields if renderer.scene.triangles else ("rays",)
+        fields = self._render_fields if renderer._triangle_offsets[-1] else ("rays",)
         self._world_bindings = [(self.renderer, name) for name in fields]
         self._world_bindings.extend(((self.dynamics, "_walls"), (self.dynamics, "_eye_height")))
         if renderer.bvh is not None:

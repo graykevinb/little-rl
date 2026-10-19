@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from tinygrad import Context, Device, Tensor, TinyJit, dtypes
 
 from sim.bvh import MetalBVH
-from sim.scene import TriangleMesh, Vec3, demo_scene
+from sim.scene import TriangleMesh, Vec3
 
 
 def _unit(v: Vec3) -> Vec3:
@@ -91,10 +91,10 @@ def _prepare_rays(parameters, destination):
 
 
 class RayTracer:
-    """JIT-replayed triangle renderer; only the Metal BVH hit query is custom.
+    """JIT-replayed batch of independent scenes; Metal uses one BVH forest query.
 
-    Scene/resolution/FOV are fixed at construction; camera is a dynamic GPU input.
-    render() returns a realized (height, width, 3) uint8 device tensor. JIT replay
+    Scenes/resolution/FOV are fixed at construction; cameras are dynamic GPU inputs.
+    render() returns a realized (B, height, width, 3) uint8 device tensor. JIT replay
     reuses its output storage: consume or clone it before the next render. One
     instance is not reentrant. Host transfer is explicit via tensor.data().
 
@@ -104,10 +104,9 @@ class RayTracer:
     Shared preparation executions are not reentrant.
     """
 
-    def __init__(self, width: int = 128, height: int = 128,
-                 scene: TriangleMesh | None = None,
-                 fov_degrees: float = 60.0, device: str | None = None, intersection: str = "auto",
-                 precision: str = "fp32"):
+    def __init__(self, width: int = 128, height: int = 128, *,
+                 scenes: Sequence[TriangleMesh], fov_degrees: float = 60.0,
+                 device: str | None = None, intersection: str = "auto", precision: str = "fp32"):
         if width <= 0 or height <= 0 or not 0 < fov_degrees < 180:
             raise ValueError("Positive dimensions and 0 < FOV < 180 are required")
         if precision not in ("fp32", "mixed-fp16"):
@@ -117,9 +116,16 @@ class RayTracer:
         self.width, self.height = width, height
         self.device = Device.canonicalize(device)
         self.intersection = _intersection_mode(self.device, intersection)
-        self.scene = scene if scene is not None else demo_scene()
-        if self.scene.triangles:
-            triangles = self.scene.triangles
+        self.scenes = tuple(scenes)
+        if not self.scenes or not all(isinstance(scene, TriangleMesh) for scene in self.scenes):
+            raise ValueError("scenes must be a nonempty sequence of TriangleMesh values")
+        self.batch_size = len(self.scenes)
+        offsets = [0]
+        for scene in self.scenes:
+            offsets.append(offsets[-1] + len(scene.triangles))
+        self._triangle_offsets = tuple(offsets)
+        triangles = tuple(t for scene in self.scenes for t in scene.triangles)
+        if triangles:
             vertices = Tensor([(t.v0, t.v1, t.v2) for t in triangles],
                               device=self.device, dtype=dtypes.float32).realize()
             smooth = Tensor([t.normals is not None for t in triangles], device=self.device, dtype=dtypes.bool).realize()
@@ -140,7 +146,7 @@ class RayTracer:
             self.checker_colors = Tensor([t.checker_color or t.color for t in triangles],
                                          device=self.device, dtype=self._shading_dtype).realize()
             self.checker_scale = Tensor([t.checker_scale for t in triangles], device=self.device, dtype=dtypes.float32).realize()
-        self.bvh = MetalBVH(self.scene, self.device) if self.intersection == "bvh" else None
+        self.bvh = MetalBVH(self.scenes, self.device) if self.intersection == "bvh" else None
 
         # Preserve the original host-computed scalar constants before FP32
         # staging; computing these from a rounded device scale changes rounding.
@@ -155,19 +161,22 @@ class RayTracer:
             _execute_preparation(_ray_preparations[key], (parameters,), (self.rays,))
         self._render = TinyJit(self._trace)
 
-    def camera(self, eye: Vec3 = (3.2, 2.2, 4.0), target: Vec3 = (0.0, 0.6, 0.0),
-               up: Vec3 = (0.0, 1.0, 0.0)) -> Tensor:
-        """Create a realized float32 (4, 3) camera: eye, right, up, forward."""
-        return Tensor(_camera_rows(eye, target, up), device=self.device, dtype=dtypes.float32).realize()
+    def camera(self, eyes: Sequence[Vec3] | None = None, targets: Sequence[Vec3] | None = None,
+               ups: Sequence[Vec3] | None = None) -> Tensor:
+        """Upload one eye/right/up/forward frame per scene as float32 (B, 4, 3)."""
+        eyes = tuple(eyes) if eyes is not None else ((3.2, 2.2, 4.0),) * self.batch_size
+        targets = tuple(targets) if targets is not None else ((0.0, 0.6, 0.0),) * self.batch_size
+        ups = tuple(ups) if ups is not None else ((0.0, 1.0, 0.0),) * self.batch_size
+        if any(len(values) != self.batch_size for values in (eyes, targets, ups)):
+            raise ValueError(f"Expected {self.batch_size} eyes, targets, and up vectors")
+        rows = [_camera_rows(eye, target, up) for eye, target, up in zip(eyes, targets, ups)]
+        return Tensor(rows, device=self.device, dtype=dtypes.float32).realize()
 
-    def render(self, camera: Tensor) -> Tensor:
-        """Render an orthonormal camera produced by camera(), without a CPU copy."""
-        if camera.shape != (4, 3) or camera.dtype != dtypes.float32 or camera.device != self.device:
-            raise ValueError(f"Camera must be float32 (4, 3) on {self.device}")
-        return self._render_frame(camera)
-
-    def _render_frame(self, camera: Tensor) -> Tensor:
-        image = self._render(camera)
+    def render(self, cameras: Tensor) -> Tensor:
+        """Enqueue all independent scene images; no host loop or readback on replay."""
+        if cameras.shape != (self.batch_size, 4, 3) or cameras.dtype != dtypes.float32 or cameras.device != self.device:
+            raise ValueError(f"Cameras must be float32 ({self.batch_size}, 4, 3) on {self.device}")
+        image = self._render(cameras)
         if self.intersection == "bvh" and self._render.cnt == 2:
             # Install only on this renderer's captured graphs, not the global backend.
             from sim.metal_replay import _enable_queued_replay
@@ -178,25 +187,33 @@ class RayTracer:
     def synchronize(self) -> None:
         Device[self.device].synchronize()
 
-    def _trace(self, camera: Tensor) -> Tensor:
-        rays = self.rays.reshape(-1, 3)
+    def _trace(self, cameras: Tensor) -> Tensor:
+        pixels = self.width * self.height
+        rays = self.rays.reshape(pixels, 3)
         if self.bvh is not None:
-            direction = (rays.unsqueeze(-1) * camera[1:4].unsqueeze(0)).sum(axis=1)
-            hits = self.bvh.intersect(camera[0], direction) if self.scene.triangles else None
-            rgb = self._shade(direction, camera[0], hits)
+            # (B, pixels, camera-basis-vector, xyz) -> (B, pixels, xyz).
+            direction = (rays.reshape(1, pixels, 3, 1) * cameras[:, 1:4].unsqueeze(1)).sum(axis=2)
+            hits = self.bvh.intersect_batch(cameras[:, 0], direction) if self._triangle_offsets[-1] else None
+            origins = cameras[:, 0].unsqueeze(1).expand(self.batch_size, pixels, 3).reshape(-1, 3)
+            rgb = self._shade(direction.reshape(-1, 3), origins, hits)
         else:
-            # Reference path: bound pairwise intermediates by ray tile size.
-            tiles = [self._trace_rays(rays[start:start+1024], camera) for start in range(0, self.width*self.height, 1024)]
+            # This loop builds the reference graph only during warmup/capture.
+            # Each tile tests only its scene's triangle slice; no padded candidates.
+            tiles = []
+            for scene_index, scene in enumerate(self.scenes):
+                origin = cameras[scene_index, 0]
+                start, stop = self._triangle_offsets[scene_index:scene_index+2]
+                for pixel in range(0, pixels, 1024):
+                    direction = (rays[pixel:pixel+1024].unsqueeze(-1)
+                                 * cameras[scene_index, 1:4].unsqueeze(0)).sum(axis=1)
+                    hits = self._tensor_hits(direction, origin, start, stop) if scene.triangles else None
+                    tiles.append(self._shade(direction, origin, hits))
             rgb = Tensor.cat(*tiles, dim=0)
-        return (rgb.cast(dtypes.float32).reshape(self.height, self.width, 3).clip(0, 1) * 255 + 0.5).cast(dtypes.uint8).contiguous().realize()
-
-    def _trace_rays(self, rays: Tensor, camera: Tensor) -> Tensor:
-        direction = (rays.unsqueeze(-1) * camera[1:4].unsqueeze(0)).sum(axis=1)
-        hits = self._tensor_hits(direction, camera[0]) if self.scene.triangles else None
-        return self._shade(direction, camera[0], hits)
+        return (rgb.cast(dtypes.float32).reshape(self.batch_size, self.height, self.width, 3).clip(0, 1)
+                * 255 + 0.5).cast(dtypes.uint8).contiguous().realize()
 
     def _tensor_hits(self, direction: Tensor, origin: Tensor,
-                     start: int = 0, stop: int | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+                     start: int, stop: int) -> tuple[Tensor, Tensor, Tensor, Tensor]:
 
         # Broadcast (rays, 1, 3) against (1, triangles, 3).
         # Two-sided Möller–Trumbore; parallel rays use a safe denominator.
@@ -248,71 +265,3 @@ class RayTracer:
         return (triangle_id >= 0).unsqueeze(1).where(rgb, background)
 
 
-class BatchedRayTracer(RayTracer):
-    """One fixed-size batch of independent scenes, not multiple views of one world.
-
-    Shared resolution/FOV; separate scene geometry, materials, and cameras.
-    render() returns reusable device-resident RGB8 storage shaped (B, H, W, 3).
-    Metal uses one forest intersection dispatch; CPU uses scene-local Tensor tiles.
-    """
-
-    def __init__(self, width: int = 128, height: int = 128, *,
-                 scenes: Sequence[TriangleMesh], fov_degrees: float = 60.0,
-                 device: str | None = None, intersection: str = "auto", precision: str = "fp32"):
-        self.scenes = tuple(scenes)
-        if not self.scenes or not all(isinstance(scene, TriangleMesh) for scene in self.scenes):
-            raise ValueError("scenes must be a nonempty sequence of TriangleMesh values")
-        mode = _intersection_mode(Device.canonicalize(device), intersection)
-        self.batch_size = len(self.scenes)
-        offsets = [0]
-        for scene in self.scenes:
-            offsets.append(offsets[-1] + len(scene.triangles))
-        self._triangle_offsets = tuple(offsets)
-        # Share packing/shading conventions, but never build a BVH over the union:
-        # the forest below preserves scene-local traversal even at identical coordinates.
-        mesh = TriangleMesh(tuple(t for scene in self.scenes for t in scene.triangles))
-        super().__init__(width, height, mesh, fov_degrees, device, intersection="tensor", precision=precision)
-        self.intersection = mode
-        self.bvh = MetalBVH(self.scenes, self.device) if mode == "bvh" else None
-
-    def camera(self, eyes: Sequence[Vec3] | None = None, targets: Sequence[Vec3] | None = None,
-               ups: Sequence[Vec3] | None = None) -> Tensor:
-        """Upload one eye/right/up/forward frame per scene as float32 (B, 4, 3)."""
-        eyes = tuple(eyes) if eyes is not None else ((3.2, 2.2, 4.0),) * self.batch_size
-        targets = tuple(targets) if targets is not None else ((0.0, 0.6, 0.0),) * self.batch_size
-        ups = tuple(ups) if ups is not None else ((0.0, 1.0, 0.0),) * self.batch_size
-        if any(len(values) != self.batch_size for values in (eyes, targets, ups)):
-            raise ValueError(f"Expected {self.batch_size} eyes, targets, and up vectors")
-        rows = [_camera_rows(eye, target, up) for eye, target, up in zip(eyes, targets, ups)]
-        return Tensor(rows, device=self.device, dtype=dtypes.float32).realize()
-
-    def render(self, cameras: Tensor) -> Tensor:
-        """Enqueue all independent scene images; no host loop or readback on replay."""
-        if cameras.shape != (self.batch_size, 4, 3) or cameras.dtype != dtypes.float32 or cameras.device != self.device:
-            raise ValueError(f"Cameras must be float32 ({self.batch_size}, 4, 3) on {self.device}")
-        return self._render_frame(cameras)
-
-    def _trace(self, cameras: Tensor) -> Tensor:
-        pixels = self.width * self.height
-        rays = self.rays.reshape(pixels, 3)
-        if self.bvh is not None:
-            # (B, pixels, camera-basis-vector, xyz) -> (B, pixels, xyz).
-            direction = (rays.reshape(1, pixels, 3, 1) * cameras[:, 1:4].unsqueeze(1)).sum(axis=2)
-            hits = self.bvh.intersect_batch(cameras[:, 0], direction) if self.scene.triangles else None
-            origins = cameras[:, 0].unsqueeze(1).expand(self.batch_size, pixels, 3).reshape(-1, 3)
-            rgb = self._shade(direction.reshape(-1, 3), origins, hits)
-        else:
-            # This loop builds the reference graph only during warmup/capture.
-            # Each tile tests only its scene's triangle slice; no padded candidates.
-            tiles = []
-            for scene_index, scene in enumerate(self.scenes):
-                origin = cameras[scene_index, 0]
-                start, stop = self._triangle_offsets[scene_index:scene_index+2]
-                for pixel in range(0, pixels, 1024):
-                    direction = (rays[pixel:pixel+1024].unsqueeze(-1)
-                                 * cameras[scene_index, 1:4].unsqueeze(0)).sum(axis=1)
-                    hits = self._tensor_hits(direction, origin, start, stop) if scene.triangles else None
-                    tiles.append(self._shade(direction, origin, hits))
-            rgb = Tensor.cat(*tiles, dim=0)
-        return (rgb.cast(dtypes.float32).reshape(self.batch_size, self.height, self.width, 3).clip(0, 1)
-                * 255 + 0.5).cast(dtypes.uint8).contiguous().realize()

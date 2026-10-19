@@ -17,8 +17,8 @@ class RayTracerTests(unittest.TestCase):
         far = tuple(self.triangle(-float(z), (0.0, 1.0, 0.0)) for z in range(1, 10))
         for triangles in ((near, *far), (*reversed(far), near)):
             with self.subTest(triangles=triangles):
-                renderer = RayTracer(1, 1, scene=TriangleMesh(triangles))
-                camera = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 0.0))
+                renderer = RayTracer(1, 1, scenes=(TriangleMesh(triangles),))
+                camera = renderer.camera(((0.0, 1.0, 3.0),), ((0.0, 1.0, 0.0),))
                 self.assertEqual(renderer.render(camera).data().tobytes(), bytes((96, 0, 0)))
 
     def test_inside_closed_mesh_hits_back_face(self):
@@ -27,8 +27,8 @@ class RayTracerTests(unittest.TestCase):
             "nodes": [{"type": "box", "center": [0.0, 1.0, 0.0],
                        "size": [2.0, 2.0, 2.0], "material": "red"}],
         })
-        renderer = RayTracer(1, 1, scene=scene)
-        camera = renderer.camera((0.0, 1.0, 0.0), (0.0, 1.0, -1.0))
+        renderer = RayTracer(1, 1, scenes=(scene,))
+        camera = renderer.camera(((0.0, 1.0, 0.0),), ((0.0, 1.0, -1.0),))
         self.assertEqual(renderer.render(camera).data().tobytes(), bytes((51, 0, 0)))
 
     def test_shared_quad_edge_does_not_leave_a_crack(self):
@@ -37,24 +37,24 @@ class RayTracerTests(unittest.TestCase):
             "nodes": [{"type": "quad", "vertices": [[-1, 0, 0], [1, 0, 0], [1, 2, 0], [-1, 2, 0]],
                        "material": "red"}],
         })
-        renderer = RayTracer(1, 1, scene=scene)
-        camera = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 0.0))
+        renderer = RayTracer(1, 1, scenes=(scene,))
+        camera = renderer.camera(((0.0, 1.0, 3.0),), ((0.0, 1.0, 0.0),))
         self.assertEqual(renderer.render(camera).data().tobytes(), bytes((96, 0, 0)))
 
     def test_parallel_ray_misses(self):
-        renderer = RayTracer(1, 1, scene=TriangleMesh((self.triangle(0.0, (1.0, 0.0, 0.0)),)))
-        camera = renderer.camera((0.0, 1.0, 3.0), (1.0, 1.0, 3.0))
+        renderer = RayTracer(1, 1, scenes=(TriangleMesh((self.triangle(0.0, (1.0, 0.0, 0.0)),)),))
+        camera = renderer.camera(((0.0, 1.0, 3.0),), ((1.0, 1.0, 3.0),))
         self.assertEqual(renderer.render(camera).data().tobytes(), bytes((74, 102, 150)))
 
     def test_empty_scene_is_sky(self):
-        renderer = RayTracer(1, 1, scene=TriangleMesh(()))
-        camera = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 0.0))
+        renderer = RayTracer(1, 1, scenes=(TriangleMesh(()),))
+        camera = renderer.camera(((0.0, 1.0, 3.0),), ((0.0, 1.0, 0.0),))
         self.assertEqual(renderer.render(camera).data().tobytes(), bytes((74, 102, 150)))
 
     def test_camera_changes_after_jit_capture(self):
-        renderer = RayTracer(1, 1, scene=TriangleMesh((self.triangle(1.0, (1.0, 0.0, 0.0)),)))
-        toward = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 0.0))
-        away = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 4.0))
+        renderer = RayTracer(1, 1, scenes=(TriangleMesh((self.triangle(1.0, (1.0, 0.0, 0.0)),)),))
+        toward = renderer.camera(((0.0, 1.0, 3.0),), ((0.0, 1.0, 0.0),))
+        away = renderer.camera(((0.0, 1.0, 3.0),), ((0.0, 1.0, 4.0),))
         for _ in range(3):
             renderer.render(toward)
         self.assertEqual(renderer.render(away).data().tobytes(), bytes((74, 102, 150)))
@@ -62,9 +62,9 @@ class RayTracerTests(unittest.TestCase):
 
     @unittest.skipUnless(Device.DEFAULT.split(":")[0] == "METAL", "Requires Metal")
     def test_queued_replay_rebinds_camera_and_preserves_saved_frames(self):
-        renderer = RayTracer(1, 1, scene=TriangleMesh((self.triangle(1.0, (1.0, 0.0, 0.0)),)))
-        toward = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 0.0))
-        away = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 4.0))
+        renderer = RayTracer(1, 1, scenes=(TriangleMesh((self.triangle(1.0, (1.0, 0.0, 0.0)),)),))
+        toward = renderer.camera(((0.0, 1.0, 3.0),), ((0.0, 1.0, 0.0),))
+        away = renderer.camera(((0.0, 1.0, 3.0),), ((0.0, 1.0, 4.0),))
         for _ in range(4):
             renderer.render(toward)
         # Cross the queue capacity without readback, then change bindings while
@@ -84,9 +84,9 @@ class RayTracerTests(unittest.TestCase):
 
     @unittest.skipUnless(Device.DEFAULT.split(":")[0] == "METAL", "Requires Metal")
     def test_queued_replay_reads_updated_camera_buffer(self):
-        renderer = RayTracer(1, 1, scene=TriangleMesh((self.triangle(1.0, (1.0, 0.0, 0.0)),)))
-        toward = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 0.0))
-        away = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 4.0))
+        renderer = RayTracer(1, 1, scenes=(TriangleMesh((self.triangle(1.0, (1.0, 0.0, 0.0)),)),))
+        toward = renderer.camera(((0.0, 1.0, 3.0),), ((0.0, 1.0, 0.0),))
+        away = renderer.camera(((0.0, 1.0, 3.0),), ((0.0, 1.0, 4.0),))
         camera = toward.clone().realize()
         for _ in range(32):
             renderer.render(camera)
@@ -98,8 +98,8 @@ class RayTracerTests(unittest.TestCase):
     def test_rectangular_image_preserves_pixel_order_across_ray_tiles(self):
         width, height = 35, 31
         offscreen = Triangle((100.0, 100.0, 0.0), (101.0, 100.0, 0.0), (100.0, 101.0, 0.0), (1.0, 0.0, 0.0))
-        renderer = RayTracer(width, height, scene=TriangleMesh((offscreen,)), fov_degrees=60.0)
-        camera = renderer.camera((0.0, 1.0, 3.0), (0.0, 1.0, 0.0))
+        renderer = RayTracer(width, height, scenes=(TriangleMesh((offscreen,)),), fov_degrees=60.0)
+        camera = renderer.camera(((0.0, 1.0, 3.0),), ((0.0, 1.0, 0.0),))
         actual = renderer.render(camera).data().tobytes()
         expected = bytearray()
         scale = math.tan(math.radians(60.0) / 2)
@@ -122,11 +122,11 @@ class RayTracerTests(unittest.TestCase):
                       {"type": "quad", "vertices": [[-10, 0, -10], [-10, 0, 10], [10, 0, 10], [10, 0, -10]],
                        "material": "ground"}],
         })
-        renderers = [RayTracer(35, 31, scene=scene, intersection=mode) for mode in ("bvh", "tensor")]
+        renderers = [RayTracer(35, 31, scenes=(scene,), intersection=mode) for mode in ("bvh", "tensor")]
         for eye, target in (((3.2, 2.2, 4), (0, 0.6, 0)), ((-2, 1.5, 3), (0, 0.6, 0)), ((0, 1, 3), (0, 1, 4))):
             frames = []
             for renderer in renderers:
-                camera = renderer.camera(eye, target)
+                camera = renderer.camera((eye,), (target,))
                 first = renderer.render(camera).data().tobytes()
                 for _ in range(3):
                     replay = renderer.render(camera).data().tobytes()

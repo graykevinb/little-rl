@@ -7,7 +7,7 @@ import time
 import zlib
 from pathlib import Path
 
-from sim.renderer import BatchedRayTracer, RayTracer
+from sim.renderer import RayTracer
 from sim.environments import MazeEnvironments
 from sim.scene import demo_scene
 
@@ -73,13 +73,9 @@ def main() -> None:
                                         device=args.device, intersection=args.intersection, precision=args.precision)
         batch = environments.next_batch(batch_size)
         renderer, camera = batch.renderer, batch.cameras
-    elif batch_size == 1:
-        renderer = RayTracer(args.width, args.height, device=args.device,
-                             intersection=args.intersection, precision=args.precision)
-        camera = renderer.camera()
     else:
-        renderer = BatchedRayTracer(args.width, args.height, scenes=tuple(demo_scene() for _ in range(batch_size)),
-                                   device=args.device, intersection=args.intersection, precision=args.precision)
+        renderer = RayTracer(args.width, args.height, scenes=tuple(demo_scene() for _ in range(batch_size)),
+                             device=args.device, intersection=args.intersection, precision=args.precision)
         camera = renderer.camera()
     if args.viewer:
         try:
@@ -106,8 +102,7 @@ def main() -> None:
                                          2.2 + 0.2 * math.sin(phase),
                                          4.0 * cosine - 3.2 * sine))
                             targets.append((0.0, 0.6, 0.0))
-                    next_camera = (renderer.camera(eye=eyes[0], target=targets[0]) if not args.maze and batch_size == 1
-                                   else renderer.camera(eyes=eyes, targets=targets))
+                    next_camera = renderer.camera(eyes=eyes, targets=targets)
                     camera.assign(next_camera).realize()
                     images = renderer.render(camera)
                     viewer.update(images, step=frame)
@@ -129,24 +124,16 @@ def main() -> None:
         renderer.synchronize()
         elapsed = time.perf_counter() - start
         rate = args.frames / elapsed
-        if batch_size == 1 and not args.maze:
-            print(f"{renderer.device} | {renderer.intersection} | {renderer.precision} | {args.width}x{args.height} | {len(renderer.scene.triangles)} triangles")
-            print(f"{args.frames} frames in {elapsed:.6f} s: {rate:,.1f} FPS, "
-                  f"{elapsed * 1000 / args.frames:.4f} ms/frame, "
-                  f"{rate * args.width * args.height / 1e6:.2f} Mpixels/s")
-        else:
-            counts = ", ".join(str(len(scene.triangles)) for scene in renderer.scenes)
-            print(f"{renderer.device} | {renderer.intersection} | {renderer.precision} | {args.width}x{args.height} | "
-                  f"batch size {batch_size} | triangles per scene: {counts}")
-            print(f"{args.frames} batches in {elapsed:.6f} s: {rate:,.1f} batches/sec, "
-                  f"{batch_size * rate:,.1f} images/sec, "
-                  f"{elapsed * 1000 / args.frames:.4f} ms/batch, "
-                  f"{batch_size * rate * args.width * args.height / 1e6:.2f} Mpixels/s")
+        counts = ", ".join(str(len(scene.triangles)) for scene in renderer.scenes)
+        print(f"{renderer.device} | {renderer.intersection} | {renderer.precision} | {args.width}x{args.height} | "
+              f"batch size {batch_size} | triangles per scene: {counts}")
+        print(f"{args.frames} batches in {elapsed:.6f} s: {rate:,.1f} batches/sec, "
+              f"{batch_size * rate:,.1f} images/sec, "
+              f"{elapsed * 1000 / args.frames:.4f} ms/batch, "
+              f"{batch_size * rate * args.width * args.height / 1e6:.2f} Mpixels/s")
         print("Warmed-up fixed-camera throughput; synchronized GPU execution, no CPU readback or image encoding.")
     else:
         image = renderer.render(camera)
-        if args.maze and batch_size == 1:
-            image = image[0].contiguous().realize()
         if batch_size > 1:
             image = image.transpose(0, 1).reshape(args.height, batch_size * args.width, 3).contiguous().realize()
         pixels = image.data().tobytes()

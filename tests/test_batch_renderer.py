@@ -2,7 +2,7 @@ import unittest
 
 from tinygrad import Device
 
-from sim.renderer import BatchedRayTracer, RayTracer
+from sim.renderer import RayTracer
 from sim.scene import Triangle, TriangleMesh
 
 
@@ -15,7 +15,7 @@ def backends():
     return [("CPU", "tensor")] + ([("METAL", "bvh")] if Device.DEFAULT.split(":")[0] == "METAL" else [])
 
 
-class BatchedRayTracerTests(unittest.TestCase):
+class BatchedRenderingTests(unittest.TestCase):
     def test_overlapping_ragged_scenes_match_independent_renderers(self):
         # A nearer object in one scene must not occlude any other scene.
         # Different counts and material/checker tables exercise packed ID offsets.
@@ -27,12 +27,12 @@ class BatchedRayTracerTests(unittest.TestCase):
         targets = tuple((x, y, z-1) for x, y, z in eyes)
         for device, intersection in backends():
             with self.subTest(device=device):
-                batch = BatchedRayTracer(9, 7, scenes=scenes, device=device, intersection=intersection)
+                batch = RayTracer(9, 7, scenes=scenes, device=device, intersection=intersection)
                 cameras = batch.camera(eyes, targets)
                 expected = []
                 for scene, eye, target in zip(scenes, eyes, targets):
-                    single = RayTracer(9, 7, scene=scene, device=device, intersection=intersection)
-                    expected.append(single.render(single.camera(eye, target)).data().tobytes())
+                    single = RayTracer(9, 7, scenes=(scene,), device=device, intersection=intersection)
+                    expected.append(single.render(single.camera((eye,), (target,))).data().tobytes())
                 for _ in range(4):
                     frame = batch.render(cameras)
                     self.assertEqual(frame.shape, (4, 7, 9, 3))
@@ -49,7 +49,7 @@ class BatchedRayTracerTests(unittest.TestCase):
         changed = (*toward[:2], (0.0, 1.0, 4.0))
         for device, intersection in backends():
             with self.subTest(device=device):
-                batch = BatchedRayTracer(1, 1, scenes=scenes, device=device, intersection=intersection)
+                batch = RayTracer(1, 1, scenes=scenes, device=device, intersection=intersection)
                 camera = batch.camera(eyes, toward)
                 replacement = batch.camera(eyes, changed)
                 for _ in range(4):
@@ -67,23 +67,26 @@ class BatchedRayTracerTests(unittest.TestCase):
         ups = ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 0.0, 1.0))
         for device, intersection in backends():
             with self.subTest(device=device):
-                batch = BatchedRayTracer(1, 1, scenes=(TriangleMesh(()),)*3, device=device, intersection=intersection)
+                batch = RayTracer(1, 1, scenes=(TriangleMesh(()),)*3, device=device, intersection=intersection)
                 camera = batch.camera(eyes, targets, ups)
                 for _ in range(4):
                     self.assertEqual(batch.render(camera).data().tobytes(), bytes((74, 102, 150, 102, 140, 204, 46, 64, 97)))
 
-    def test_batch_one_matches_scalar_and_rejects_missing_camera_rows(self):
+    def test_batch_one_output_shape_and_invalid_cameras(self):
         scene = TriangleMesh(plane(0.0, (0.0, 1.0, 0.0)))
-        batch = BatchedRayTracer(3, 2, scenes=(scene,), device="CPU")
-        single = RayTracer(3, 2, scene=scene, device="CPU")
-        camera = batch.camera()
-        self.assertEqual(batch.render(camera).data().tobytes(), single.render(single.camera()).data().tobytes())
+        batch = RayTracer(3, 2, scenes=(scene,), device="CPU")
+        self.assertEqual(batch.camera().shape, (1, 4, 3))
+        camera = batch.camera(((0.0, 1.0, 3.0),), ((0.0, 1.0, 0.0),))
+        self.assertEqual(camera.shape, (1, 4, 3))
+        frame = batch.render(camera)
+        self.assertEqual(frame.shape, (1, 2, 3, 3))
+        self.assertEqual(frame.data().tobytes(), bytes((0, 96, 0)) * 6)
         with self.assertRaises(ValueError):
-            batch.render(single.camera())
+            batch.render(camera[0])
         with self.assertRaises(ValueError):
             batch.camera(eyes=())
         with self.assertRaises(ValueError):
-            BatchedRayTracer(scenes=(), device="CPU")
+            RayTracer(scenes=(), device="CPU")
 
 
 if __name__ == "__main__":

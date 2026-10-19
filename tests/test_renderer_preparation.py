@@ -13,7 +13,7 @@ from unittest.mock import patch
 from tinygrad import Context, Device, Tensor, TinyJit, dtypes
 
 from sim.bvh import MetalBVH
-from sim.renderer import BatchedRayTracer
+from sim.renderer import RayTracer
 from sim.scene import Triangle, TriangleMesh
 from train.rollout import grayscale
 
@@ -32,20 +32,19 @@ def forbid_readback():
 
 def eager_renderer(scenes, width, height, fov, device, precision, intersection):
     """Independent original eager preparation, unchanged tracing/shading backend."""
-    renderer = BatchedRayTracer.__new__(BatchedRayTracer)
+    renderer = RayTracer.__new__(RayTracer)
     renderer.scenes = tuple(scenes)
     renderer.batch_size = len(scenes)
     offsets = [0]
     for scene in scenes:
         offsets.append(offsets[-1] + len(scene.triangles))
     renderer._triangle_offsets = tuple(offsets)
-    renderer.scene = TriangleMesh(tuple(triangle for scene in scenes for triangle in scene.triangles))
+    triangles = tuple(triangle for scene in scenes for triangle in scene.triangles)
     renderer.width, renderer.height = width, height
     renderer.device = Device.canonicalize(device)
     renderer.precision, renderer.intersection = precision, intersection
     renderer._shading_dtype = dtypes.float16 if precision == "mixed-fp16" else dtypes.float32
-    if renderer.scene.triangles:
-        triangles = renderer.scene.triangles
+    if renderer._triangle_offsets[-1]:
         vertices = Tensor([(triangle.v0, triangle.v1, triangle.v2) for triangle in triangles],
                           device=device, dtype=dtypes.float32).realize()
         renderer.v0 = vertices[:, 0].contiguous().realize()
@@ -142,7 +141,7 @@ class RendererPreparationTests(unittest.TestCase):
                     scenes = (tuple(TriangleMesh(()) for _ in counts) if empty else changed_scenes(counts, generation))
                     fov = 45.0 + 11.0 * generation + 3.0 * key_index
                     with forbid_readback():
-                        renderer = BatchedRayTracer(width, height, scenes=scenes, fov_degrees=fov,
+                        renderer = RayTracer(width, height, scenes=scenes, fov_degrees=fov,
                                                     device=device, intersection=intersection, precision=precision)
                         oracle = eager_renderer(scenes, width, height, fov, device, precision, intersection)
                         toward, away = cameras(renderer)

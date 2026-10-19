@@ -21,8 +21,8 @@ class MazeEnvironmentTests(unittest.TestCase):
                 self.assertNotEqual(first.mazes[0].horizontal_walls, second.mazes[0].horizontal_walls)
                 references = []
                 for maze in second.mazes:
-                    single = RayTracer(7, 5, scene=maze.scene, device=device)
-                    references.append(single.render(single.camera(maze.spawn_eye, maze.spawn_target)).data().tobytes())
+                    single = RayTracer(7, 5, scenes=(maze.scene,), device=device)
+                    references.append(single.render(single.camera((maze.spawn_eye,), (maze.spawn_target,))).data().tobytes())
                 for _ in range(4):
                     image = second.render()
                     self.assertEqual(image.shape, (2, 5, 7, 3))
