@@ -18,9 +18,11 @@ import time
 from pathlib import Path
 
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
+from interpret.replay import public_entry, read_episode, read_index
 
 RUNS_DIR = Path(__file__).resolve().parent / "runs"
 DIST_DIR = Path(__file__).resolve().parent / "frontend" / "dist"
+REPLAYS_DIR = Path(__file__).resolve().parent / "replays"
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _REQUIRED = ("loss", "reward", "steps_per_second")
 _OPTIONAL = ("crashes", "cells_explored")
@@ -146,12 +148,50 @@ def list_runs(runs_dir: Path) -> list[dict]:
     return found
 
 
-def create_app(runs_dir: Path = RUNS_DIR, dist_dir: Path = DIST_DIR) -> Flask:
+def create_app(runs_dir: Path = RUNS_DIR, dist_dir: Path = DIST_DIR,
+               replays_dir: Path = REPLAYS_DIR) -> Flask:
     runs_dir.mkdir(parents=True, exist_ok=True)
     app = Flask(__name__)
     app.config["RUNS_DIR"] = runs_dir
     app.config["DIST_DIR"] = dist_dir
     app.config["HUB"] = Hub()
+    app.config["REPLAYS_DIR"] = Path(replays_dir)
+
+    def replay_path(replay_id):
+        root = app.config["REPLAYS_DIR"].resolve()
+        path = root / replay_id
+        if not _ID.fullmatch(replay_id) or path.resolve().parent != root or path.is_symlink():
+            abort(404)
+        return path
+
+    @app.get("/api/replays")
+    def replays():
+        found = []
+        root = app.config["REPLAYS_DIR"]
+        if root.is_dir():
+            for path in sorted(root.iterdir()):
+                if not _ID.fullmatch(path.name) or not path.is_dir() or path.is_symlink():
+                    continue
+                try:
+                    found.append({"id": path.name, "episodes": len(read_index(path))})
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+        return jsonify(found)
+
+    @app.get("/api/replays/<replay_id>")
+    def replay_summary(replay_id):
+        try:
+            entries = read_index(replay_path(replay_id))
+            return jsonify({"id": replay_id, "episodes": [public_entry(entry) for entry in entries]})
+        except (OSError, ValueError, KeyError, TypeError):
+            abort(404)
+
+    @app.get("/api/replays/<replay_id>/episodes/<int:episode_index>")
+    def replay_episode(replay_id, episode_index):
+        try:
+            return jsonify(read_episode(replay_path(replay_id), episode_index))
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            abort(404)
 
     @app.after_request
     def _api_cache(response):
@@ -287,10 +327,11 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--runs", type=Path, default=RUNS_DIR)
+    parser.add_argument("--replays", type=Path, default=REPLAYS_DIR)
     args = parser.parse_args()
     if args.port <= 0:
         parser.error("--port must be positive")
-    app = create_app(args.runs)
+    app = create_app(args.runs, replays_dir=args.replays)
     stop = threading.Event()
     thread = threading.Thread(target=watch, args=(args.runs, app.config["HUB"], stop), daemon=True)
     thread.start()

@@ -17,6 +17,7 @@ import {
   Tooltip,
 } from "chart.js";
 import { NavLink, Navigate, Outlet, Route, Routes, useParams } from "react-router-dom";
+import ReplayView from "./ReplayView.jsx";
 
 ChartJS.register(LinearScale, PointElement, LineElement, Tooltip, Filler, Decimation);
 
@@ -100,7 +101,11 @@ function Shell() {
           <h1>interpret</h1>
           <span>{runs.length} runs</span>
         </div>
-        <nav className="run-list">
+        <nav aria-label="Dashboard sections" className="section-nav">
+          <NavLink to="/" end>Metrics</NavLink>
+          <NavLink to="/replays">Maze replays</NavLink>
+        </nav>
+        <nav className="run-list" aria-label="Metric runs">
           {runs.map((run) => (
             <NavLink key={run.id} to={`/runs/${run.id}`} className={({ isActive }) => `run-link${isActive ? " active" : ""}`}>
               <i className={`dot ${run.status}`} />
@@ -130,6 +135,7 @@ function IndexGate() {
           Start training. Each run lands in <code>interpret/runs</code> as CSV.
           Click a run here to plot loss, reward, and steps/s against steps.
         </p>
+        <p><NavLink to="/replays">Browse maze replays</NavLink> — no metric run required.</p>
       </section>
     );
   }
@@ -348,6 +354,7 @@ export function App() {
         <Route element={<Shell />}>
           <Route index element={<IndexGate />} />
           <Route path="runs/:id" element={<RunView />} />
+          <Route path="replays/:id?" element={<ReplayView />} />
         </Route>
       </Routes>
     </RunStore>

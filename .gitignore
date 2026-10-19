@@ -11,3 +11,5 @@ autoresearch/results/
 autoresearch/verification/
 training-runs/
 training-results/
+interpret/replays/
+interpret/frontend/dist/

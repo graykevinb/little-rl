@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import mkdtemp
 
-from tinygrad import Context, Device, Tensor, TinyJit
+from tinygrad import Context, Device, Tensor, TinyJit, dtypes
 from tinygrad.nn.state import get_state_dict, safe_save
 
 from interpret.client import RunLogger
@@ -51,12 +51,13 @@ class TrainingConfig:
 class HeadlessTrainer:
     """Collect a complete batch, update once, then replace the environments.
 
-    No viewer is imported. Device-to-host transfers are the CLI's batch-level
-    metrics/checkpoint only; this method returns device-resident scalar metrics.
+    No viewer is imported. Device-to-host transfers are batch-level metrics and
+    checkpoints, plus uint8 actions only when an optional recorder is supplied.
     """
 
-    def __init__(self, config: TrainingConfig):
+    def __init__(self, config: TrainingConfig, *, recorder=None):
         self.config = config
+        self.recorder = recorder
         self.device = Device.canonicalize(config.device)
         Tensor.manual_seed(config.seed)
         self.model = ActorCritic(self.device, mixed_precision=config.mixed_precision_training)
@@ -80,6 +81,9 @@ class HeadlessTrainer:
             metrics = metric_destination(6, self.device)
             self._metric_updates[key](losses, rollout.rewards, rollout.collisions, dynamics.visited, metrics)
         self.batches_trained += 1
+        if self.recorder is not None:
+            self.recorder.submit(batch.mazes, rollout.actions.cast(dtypes.uint8).numpy(),
+                                 batch=self.batches_trained - 1)
         return metrics
 
     def _reduce_metrics(self, losses: Tensor, rewards: Tensor, collisions: Tensor,
@@ -148,6 +152,8 @@ def _run_cli() -> None:
     parser.add_argument("--save-every", type=int, default=10, metavar="N",
                         help="Save numbered model weights every N batches (default: %(default)s); always save final weights")
     parser.add_argument("--checkpoint-dir", type=Path, help="Explicit empty checkpoint directory for this run")
+    parser.add_argument("--record-replay", type=Path,
+                        help="Record compact maze/actions into a NEW directory; batch queue backpressures without dropping")
     parser.add_argument("--metrics-dir", type=Path, help="CSV/metadata directory; defaults to interpret/runs")
     parser.add_argument("--result-file", type=Path,
                         help="Atomic completion JSON outside weights; defaults to training-results/ID.json "
@@ -194,6 +200,7 @@ def _run_cli() -> None:
 
     trainer = None
     logger = None
+    recorder = None
     stop_requested = False
 
     def request_stop(signum, frame):
@@ -205,7 +212,10 @@ def _run_cli() -> None:
 
     previous_sigint = signal.signal(signal.SIGINT, request_stop)
     try:
-        trainer = HeadlessTrainer(config)
+        if args.record_replay is not None:
+            from interpret.replay import ReplayRecorder
+            recorder = ReplayRecorder(args.record_replay)
+        trainer = HeadlessTrainer(config) if recorder is None else HeadlessTrainer(config, recorder=recorder)
         print(f"{trainer.device} | headless recurrent A2C | CNN-LSTM | 64x64 grayscale | maze {config.grid_width}x{config.grid_height} | "
               f"batch {config.batch_size} | episode length {config.episode_length} | "
               f"simulator {config.simulator_precision} | training "
@@ -273,8 +283,12 @@ def _run_cli() -> None:
             raise
         finally:
             try:
-                if logger is not None:
-                    logger.close()
+                try:
+                    if recorder is not None:
+                        recorder.close()
+                finally:
+                    if logger is not None:
+                        logger.close()
             except BaseException as error:
                 record_failure(error)
                 raise

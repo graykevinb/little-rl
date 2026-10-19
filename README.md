@@ -187,14 +187,12 @@ Drop caller references to old batches to release their geometry/capture storage;
 retained old batches remain independently renderable. Generation/upload and JIT
 warmup are reset-time costs, not part of warmed rendering throughput.
 All batch sizes, including one, retain the leading batch axis.
-The CLI viewer rotates cameras inside the first cell rather than outside the maze.
 
 Maze verification: 47 regressions passed, including CPU/Metal batch replacement
 after JIT capture. A Metal smoke run rendered and inspected four 8×6 mazes;
 successive batches of sizes 4, 4, and 1 with camera updates matched independent
 single-scene renders. Singleton CPU PNG output and mixed-FP16 Metal benchmarking
-were also exercised. The native CLI viewer displayed four rotating maze cameras
-and exited cleanly after the finite smoke run.
+were also exercised.
 
 ### Headless CNN-LSTM training
 
@@ -458,48 +456,112 @@ transitions/s over its final two batches (1.203 s including reset and learning).
 This is throughput evidence, not a GPU-utilization measurement or convergence claim.
 
 
-### Metal debug viewer
+### Browser WebGPU replay
+
+The native Metal viewer and `main.py --viewer` have been removed. Interpretation
+uses recorded maze topology and discrete actions, reconstructed in a browser.
+The server needs neither a desktop nor a GPU; WebGPU runs on the viewing client.
+Rendering PNGs with `main.py` remains available on supported tinygrad backends.
+
+Build the frontend and create a standalone CPU debug recording:
 
 ```sh
-uv run main.py --viewer --batch-size 8
-uv run main.py --viewer --batch-size 8 --precision mixed-fp16 --viewer-fps 30 --viewer-columns 4
+(cd interpret/frontend && npm ci && npm run build)
+uv run python -m interpret.replay interpret/replays/demo --maze 8 8 --episodes 4 --steps 256 --seed 42
+uv run python -m interpret.server
+# Open http://127.0.0.1:8765/replays
 ```
 
-The native macOS window shows every batch member in scene order, with zero-based agent indices and a step counter in the title. Resize it to reflow the automatic grid; image aspect ratios are preserved with nearest-neighbor sampling. `--viewer-columns` fixes the column count. The CLI animates independently phased cameras until the window closes or Ctrl-C is pressed. It does not save PNGs, and `--viewer` is mutually exclusive with `--benchmark`.
+This debug command executes deterministic random actions through `MazeDynamics`;
+it does not train a policy. Recording directories must be new, with names containing
+only letters, digits, dots, underscores or hyphens and starting with a letter or
+digit. Existing recordings are never overwritten or implicitly resumed.
 
-Training-loop integration:
+The **Maze replays** tab works independently of metric runs. Select a recording
+and episode/world, play or pause, change playback speed, scrub to an exact step,
+or click an action. Step zero is spawn; step N is the state after action N.
+**Follow newest completed episodes** polls every four seconds while visible.
+
+The right-side **Action history** is independently scrollable and keeps the current
+step visible during playback or seeking. Click any row to seek. Each row shows its
+reconstructed reward: zero is gray, positive rewards blend toward green relative
+to the episode maximum, and negative rewards blend toward red relative to the
+episode minimum. Spawn is neutral and has no action reward. Rewards use the same
+first-visit, step-cost and collision rules as `MazeDynamics`; recordings need no
+additional per-step data. Long histories render only the visible rows, and the
+panel stacks below the viewer on narrow screens.
+
+**Interpolate steps** is enabled by default. Playback smoothly blends cell-centre
+movement and quarter-turns for the agent camera and inspection marker. Pausing
+freezes the current visual pose; scrubbing or selecting an action snaps to its
+exact recorded state. Disable interpolation for the original discrete playback.
+This is display-only: recorded actions, collision checks, and movement semantics
+are unchanged.
+
+**Free-fly inspection:** focus the canvas, drag to look, use WASD to move,
+Q/E to descend/ascend, and Shift to move faster. Reset / overview restores the
+overview. The orange arrow shows the robot's location and heading.
+**Reconstructed agent:** follows the recorded cell-centre pose and 60° camera FOV;
+choose pixelated 64×64 or full resolution. These are reconstructed views, not
+captured training pixels; the separate raster renderer is not a pixel-identity
+oracle for the tinygrad ray tracer.
+
+WebGPU requires a supported browser and a secure context: localhost or HTTPS.
+For a headless remote server, use an SSH tunnel such as
+`ssh -L 8765:127.0.0.1:8765 HOST`, then open the localhost URL. The viewer reports
+missing GPU support explicitly; it never silently substitutes WebGL.
+`interpret.server --replays PATH` selects another root of recording directories.
+Keep the development server bound to localhost; use an authenticated HTTPS
+deployment if exposing it remotely.
+
+#### Recording training rollouts
+
+Recording is opt-in:
+
+```sh
+uv run python -m train.main --record-replay interpret/replays/training-run --batches 100
+```
+
+The training CLI retains its existing dependency on
+`autoresearch.benchmark.training_lock`; that module must be available to launch
+it. Library callers can explicitly attach a recorder without the CLI:
 
 ```python
-from sim.environments import MazeEnvironments
-from sim.viewer import MetalBatchViewer
+from interpret.replay import ReplayRecorder
+from train.main import HeadlessTrainer, TrainingConfig
 
-environments = MazeEnvironments(seed=42, grid_width=16, grid_height=12, device="METAL")
-batch = environments.next_batch(8)
-renderer = batch.renderer
-
-with MetalBatchViewer(device=renderer.device, max_fps=30) as viewer:
-    for step in range(10_000):
-        if step and step % 1000 == 0:
-            batch = environments.next_batch(8)
-        observations = batch.render()
-        viewer.update(observations, step=step)
-        # Use observations directly in your policy/training operations.
-        # Closing the debug window does not break this loop.
-batch.renderer.synchronize()
+with ReplayRecorder("interpret/replays/training-run") as recorder:
+    trainer = HeadlessTrainer(TrainingConfig(), recorder=recorder)
+    trainer.train_batch()
 ```
 
-`update()` accepts already-realized, contiguous RGB8 tensors shaped `(H, W, 3)` or `(B, H, W, 3)` on the viewer's Metal device. Contiguous slices are supported, including unaligned RGB byte offsets. Unsupported dtype/device, unrealized tensors, and noncontiguous views are rejected rather than silently converted or copied.
+Library GPU callers must acquire the shared machine-wide training lock themselves.
+Without a recorder, training adds no action readback. With one, each completed
+batch transfers only its uint8 action history before reusable rollout storage is
+overwritten; observations, recurrent state, and learning stay device-resident.
 
-**Zero-copy image path:** `sim/viewer.py` passes the existing `MTLBuffer` and byte offset to the native bridge in `sim/metal_viewer.mm`. Its fragment shader reads RGB8 directly into the window drawable; there is no CPU pixel readback, pixel upload, intermediate image texture, or image clone. Grid metadata is uploaded separately. Rendering and presentation share tinygrad's command queue, so call `update(observations)` **before the next render overwrites that output**. Submitted viewer command buffers are registered with tinygrad so device synchronization and CPU uploads also respect the outstanding reader. The ray-tracing and shading implementation is unchanged.
+#### Storage and ownership
 
-`update()` returns `True` when a draw was submitted, otherwise `False`. It pumps window events even when throttled; rate-limited, busy, minimized, or occluded observations are dropped. Drawable acquisition runs on a worker rather than blocking training on `nextDrawable`; at most two viewer draws are in flight. Neither `update()` nor `poll()` sleeps or waits for GPU completion. AppKit event processing still runs synchronously on the main thread; this is a debug UI, not a hard real-time API.
+Each recording has an append-only `batches.bin` and `index.jsonl`. Version 1 stores
+maze wall topology as bits and actions as two-bit values, with dimensions, initial
+heading and wall height. Geometry is reconstructed from walls, not regenerated
+from a seed, so old recordings do not depend on future RNG/generator behavior.
+Movement remains one-metre forward/backward or 90° in-place turns, including
+blocked moves.
 
-Create, poll, update, and close the viewer on the **main thread**. `poll()` / `is_open` process events and report window state; after closure, `update()` simply returns `False` and training can continue. Use the context manager or explicitly call `close()`. Do not concurrently overwrite the observation buffer from another thread while submitting its draw.
+An 8×8 maze with 256 actions occupies **103 bytes of binary episode data**, plus
+its index entry and the file's shared eight-byte header. At 2,000 aggregate
+transitions/s, action payload alone is 500 bytes/s; world/index overhead depends
+on episode length. No images, per-step files, or per-step disk writes are used.
 
-Requires a logged-in macOS desktop, Metal, and Xcode Command Line Tools (`xcode-select --install`). The small Objective-C++ bridge is compiled once into a source-hashed temporary cache; no PyObjC or additional Python dependency is required. This integration uses the project's pinned tinygrad Metal internals.
-
-Verification: 41 renderer regressions passed. Native desktop smoke checks exercised eight changing cameras, resizing from a 4×2 to a 3×3 grid, fixed-column CLI viewing, and native window closure followed by further rendering. A readback-guarded run submitted 1,289 draws without CPU pixel readback. A single-image slice at byte offset 969 displayed the expected green image, and noncontiguous/unrealized/wrong-dtype inputs were rejected.
-
+One background writer appends completed batches and fsyncs data before publishing
+and fsyncing each batch's index entry. The default queue holds two pending batches;
+it retains compact topology/action data, not rendered geometry. Recording is
+lossless: a full queue backpressures the producer, and disk failures surface to
+the caller. Closing drains and joins the writer. Incomplete index lines and
+uncommitted/truncated binary tails are ignored; previously completed batches
+remain browseable. Readers seek to the selected episode rather than loading all
+recorded action streams.
 
 ### Precision options
 
