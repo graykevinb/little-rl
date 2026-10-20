@@ -446,6 +446,11 @@ mini.css supplies base typography and controls, with the custom green palette
 and application-specific replay/chart layout in `styles.css`. Checkboxes keep
 native checkmarks so they do not require a symbol font.
 
+The replay viewport uses npm-vendored Three.js (`three/webgpu`) directly in
+`ReplayCanvas.jsx`. Native cameras, lit meshes and screen-space wide lines replace
+the raw WebGPU shaders and pipeline management. React still owns replay controls,
+reconstruction and charts; Three.js owns the persistent 3D scene and renderer.
+
 The server reads every CSV in that folder. Click a previous run to plot it. A
 running training process also posts points when the server is up, so the open
 chart follows the live run. `--interpret-url` changes that target.

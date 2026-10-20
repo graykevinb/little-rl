@@ -1,333 +1,230 @@
 import { useEffect, useRef, useState } from "react";
-import { DIRECTIONS, interpolatedPoseAt, poseAt } from "./replay.js";
+import {
+  AmbientLight, BufferGeometry, Color, DataTexture, DirectionalLight, DoubleSide,
+  Float32BufferAttribute, Line2NodeMaterial, Mesh, MeshBasicMaterial, MeshLambertMaterial,
+  NearestFilter, OrthographicCamera, PerspectiveCamera, PlaneGeometry, RepeatWrapping,
+  Scene, SRGBColorSpace, Vector3, WebGPURenderer,
+} from "three/webgpu";
+import { LineSegmentsGeometry } from "three/addons/lines/LineSegmentsGeometry.js";
+import { LineSegments2 } from "three/addons/lines/webgpu/LineSegments2.js";
+import { interpolatedPoseAt, poseAt } from "./replay.js";
 
-const SHADER = `
-struct Camera { eye: vec4f, right: vec4f, up: vec4f, forward: vec4f, projection: vec4f, robot: vec4f, flags: vec4f };
-@group(0) @binding(0) var<uniform> camera: Camera;
-struct Vertex { @location(0) position: vec3f, @location(1) normal: vec3f, @location(2) color: vec3f, @location(3) kind: f32 };
-struct Fragment { @builtin(position) position: vec4f, @location(0) world: vec3f, @location(1) normal: vec3f, @location(2) color: vec3f, @location(3) @interpolate(flat) kind: f32 };
-fn project(world: vec3f) -> vec4f {
-  let delta = world - camera.eye.xyz;
-  let x = dot(delta, camera.right.xyz);
-  let y = dot(delta, camera.up.xyz);
-  let z = dot(delta, camera.forward.xyz);
-  let near = camera.projection.z;
-  let far = camera.projection.w;
-  if (camera.flags.y > 0.5) {
-    return vec4f(x / (camera.projection.x * camera.projection.y), y / camera.projection.y, (z - near) / (far - near), 1.0);
-  }
-  return vec4f(x / (camera.projection.x * camera.projection.y), y / camera.projection.y, far / (far - near) * z - near * far / (far - near), z);
-}
-@vertex fn meshVertex(vertex: Vertex) -> Fragment {
-  var world = vertex.position;
-  if (vertex.kind > 1.5) {
-    let angle = camera.robot.w * 1.57079632679;
-    world = vec3f(world.x * cos(angle) + world.z * sin(angle), world.y, world.z * cos(angle) - world.x * sin(angle)) + camera.robot.xyz;
-  }
-  var output: Fragment;
-  output.position = project(world);
-  output.world = world; output.normal = vertex.normal; output.color = vertex.color; output.kind = vertex.kind;
-  return output;
-}
-@fragment fn meshFragment(input: Fragment) -> @location(0) vec4f {
-  if (input.kind > 1.5 && camera.flags.x < 0.5) { discard; }
-  var color = input.color;
-  if (input.kind < 0.5 && (u32(floor(max(input.world.x, 0.0))) + u32(floor(max(input.world.z, 0.0)))) % 2u != 0u) { color = vec3f(0.35); }
-  let diffuse = max(dot(normalize(input.normal), vec3f(-0.4364357805, 0.8728715609, 0.2182178902)), 0.0);
-  var light = 0.2 + 0.8 * diffuse;
-  if (input.kind > 1.5) { light = 1.0; }
-  return vec4f(color * light, 1.0);
-}
-// Expand explicit wall edges into screen-space ribbons, not triangle wireframes.
-@vertex fn edgeVertex(@location(0) start: vec3f, @location(1) end: vec3f,
-                      @builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
-  let corners = array<vec2f, 6>(vec2f(0, -1), vec2f(1, -1), vec2f(1, 1),
-                               vec2f(0, -1), vec2f(1, 1), vec2f(0, 1));
-  var a = project(start);
-  var b = project(end);
-  // Clip against the near plane before dividing by w (including behind-camera endpoints).
-  if (a.z < 0 && b.z < 0) { return vec4f(2, 2, 2, 1); }
-  if (a.z < 0) { a = mix(a, b, a.z / (a.z - b.z)); }
-  if (b.z < 0) { b = mix(b, a, b.z / (b.z - a.z)); }
-  // flags.zw is the half-stroke width in normalized screen coordinates.
-  let direction = (b.xy / b.w - a.xy / a.w) / camera.flags.zw;
-  let extent = length(direction);
-  if (extent < 0.00001) { return vec4f(2, 2, 2, 1); }
-  let normal = vec2f(-direction.y, direction.x) / extent;
-  let corner = corners[index];
-  let point = mix(a, b, corner.x);
-  return vec4f(point.xy + normal * camera.flags.zw * corner.y * point.w, point.z, point.w);
-}
-@fragment fn edgeFragment() -> @location(0) vec4f {
-  return vec4f(0.035, 0.045, 0.06, 1);
-}
-struct Sky { @builtin(position) position: vec4f, @location(0) uv: vec2f };
-@vertex fn skyVertex(@builtin(vertex_index) index: u32) -> Sky {
-  let points = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-  var output: Sky; output.position = vec4f(points[index], 0.99999, 1.0); output.uv = points[index]; return output;
-}
-@fragment fn skyFragment(input: Sky) -> @location(0) vec4f {
-  var direction = camera.forward.xyz;
-  if (camera.flags.y < 0.5) {
-    direction = normalize(camera.forward.xyz + camera.right.xyz * input.uv.x * camera.projection.x * camera.projection.y + camera.up.xyz * input.uv.y * camera.projection.y);
-  }
-  let sky = clamp(direction.y * 0.5 + 0.5, 0.0, 1.0);
-  return vec4f(vec3f(0.18, 0.25, 0.38) + vec3f(0.22, 0.30, 0.42) * sky, 1.0);
-}`;
-
-function geometry(episode) {
-  const vertices = [], edges = [], seenEdges = new Set();
-  const quad = (points, normal, color, kind) => {
-    for (const index of [0, 1, 2, 0, 2, 3]) vertices.push(...points[index], ...normal, ...color, kind);
-    if (kind === 1) {
-      for (let i = 0; i < 4; i++) {
-        const a = points[i], b = points[(i + 1) % 4];
-        const aKey = a.join(","), bKey = b.join(",");
-        const key = aKey < bKey ? `${aKey}:${bKey}` : `${bKey}:${aKey}`;
-        if (!seenEdges.has(key)) { seenEdges.add(key); edges.push(...a, ...b); }
-      }
+function wallGeometry(episode) {
+  const positions = [], edges = [], seen = new Set();
+  const quad = (points) => {
+    for (const index of [0, 1, 2, 0, 2, 3]) positions.push(...points[index]);
+    // Only wall perimeters: no triangle diagonals or duplicate shared edges.
+    for (let i = 0; i < 4; i++) {
+      const a = points[i], b = points[(i + 1) % 4];
+      const key = [a.join(","), b.join(",")].sort().join(":");
+      if (!seen.has(key)) { seen.add(key); edges.push(...a, ...b); }
     }
   };
-  const { width: w, height: h, wall_height: top } = episode;
-  quad([[0, 0, 0], [0, 0, h], [w, 0, h], [w, 0, 0]], [0, 1, 0], [0.55, 0.55, 0.55], 0);
-  const wall = [0.75, 0.8, 0.85];
+  const top = episode.wall_height;
   episode.horizontal_walls.forEach((row, z) => row.forEach((present, x) => {
-    if (present) quad([[x, 0, z], [x + 1, 0, z], [x + 1, top, z], [x, top, z]], [0, 0, 1], wall, 1);
+    if (present) quad([[x, 0, z], [x + 1, 0, z], [x + 1, top, z], [x, top, z]]);
   }));
   episode.vertical_walls.forEach((row, z) => row.forEach((present, x) => {
-    if (present) quad([[x, 0, z], [x, 0, z + 1], [x, top, z + 1], [x, top, z]], [-1, 0, 0], wall, 1);
+    if (present) quad([[x, 0, z], [x, 0, z + 1], [x, top, z + 1], [x, top, z]]);
   }));
-  // Orange heading arrow, visible only in inspection; not part of agent pixels.
-  for (const point of [[0, 0.08, 0.34], [-0.19, 0.08, -0.18], [0.19, 0.08, -0.18]]) {
-    vertices.push(...point, 0, 1, 0, 1, 0.64, 0.12, 2);
-  }
-  return { vertices: new Float32Array(vertices), edges: new Float32Array(edges) };
+  const walls = new BufferGeometry();
+  walls.setAttribute("position", new Float32BufferAttribute(positions, 3));
+  walls.computeVertexNormals();
+  return { walls, edges: new LineSegmentsGeometry().setPositions(edges) };
 }
 
 function overview(episode) {
   const span = Math.max(episode.width, episode.height, episode.wall_height, 2);
-  const position = [episode.width / 2, span * 1.1 + episode.wall_height, -span * 0.65];
-  const target = [episode.width / 2, 0, episode.height / 2];
-  const delta = target.map((value, index) => value - position[index]);
-  return { position, yaw: Math.atan2(delta[0], delta[2]), pitch: Math.atan2(delta[1], Math.hypot(delta[0], delta[2])),
-    span: Math.hypot(...delta) * 2 * Math.tan(Math.PI / 6) };
+  const position = new Vector3(episode.width / 2, span * 1.1 + episode.wall_height, -span * 0.65);
+  const delta = new Vector3(episode.width / 2, 0, episode.height / 2).sub(position);
+  return { position, yaw: Math.atan2(delta.x, delta.z), pitch: Math.atan2(delta.y, Math.hypot(delta.x, delta.z)),
+    span: delta.length() * 2 * Math.tan(Math.PI / 6) };
 }
 
 export default function ReplayCanvas({ episode, poses, step, playhead, interpolate, perspective, projection, pixelated, resetKey, loading = false }) {
   const host = useRef(null);
   const canvas = useRef(null);
-  const current = useRef({ episode, poses, step, playhead, interpolate, perspective, projection, pixelated, resetKey });
+  const current = useRef(null);
   current.current = { episode, poses, step, playhead, interpolate, perspective, projection, pixelated, resetKey };
   const [status, setStatus] = useState("Starting WebGPU…");
   const [error, setError] = useState("");
 
   useEffect(() => {
-    let disposed = false, device, context, depth, vertexBuffer, edgeBuffer, uniformBuffer, observer, frame;
+    const node = canvas.current, container = host.current;
+    const events = new AbortController(), keys = new Set(), target = new Vector3();
+    let disposed = false, failed = false, initialized = false, renderer, frame, drag = null;
     let free = overview(current.current.episode), lastTime = 0, lastReset = current.current.resetKey;
-    let renderedEpisode = null, vertexCount = 0, edgeCount = 0;
-    let drag = null;
-    const keys = new Set();
-    const node = canvas.current;
-    const container = host.current;
+    let renderedEpisode = null, sizedWidth = 0, sizedHeight = 0, sizedRatio = 0;
+    let width = container.clientWidth, height = container.clientHeight;
+    const observer = new ResizeObserver(([entry]) => {
+      width = Math.max(1, Math.floor(entry.contentRect.width));
+      height = Math.max(1, Math.floor(entry.contentRect.height));
+    });
+    observer.observe(container);
     const fail = (message) => {
       if (disposed) return;
-      cancelAnimationFrame(frame);
+      failed = true; cancelAnimationFrame(frame);
       node.dataset.renderer = "unavailable";
       setError(message); setStatus("WebGPU unavailable");
     };
     setError(""); setStatus("Starting WebGPU…");
-    const keyDown = (event) => {
-      if (current.current.perspective !== "inspection" || event.ctrlKey || event.altKey || event.metaKey) return;
-      if (["w", "a", "s", "d", "q", "e", "shift"].includes(event.key.toLowerCase())) {
-        event.preventDefault(); keys.add(event.key.toLowerCase());
-      }
+
+    const handlers = {
+      keydown(event) {
+        if (current.current.perspective !== "inspection" || event.ctrlKey || event.altKey || event.metaKey) return;
+        const key = event.key.toLowerCase();
+        if (["w", "a", "s", "d", "q", "e", "shift"].includes(key)) { event.preventDefault(); keys.add(key); }
+      },
+      keyup(event) { keys.delete(event.key.toLowerCase()); },
+      blur() { keys.clear(); drag = null; },
+      pointerdown(event) {
+        if (event.button !== 0 || current.current.perspective !== "inspection") return;
+        node.focus(); node.setPointerCapture(event.pointerId); drag = [event.clientX, event.clientY];
+      },
+      pointermove(event) {
+        if (!drag || current.current.perspective !== "inspection") return;
+        free.yaw -= (event.clientX - drag[0]) * 0.005;
+        free.pitch = Math.max(-1.54, Math.min(1.54, free.pitch - (event.clientY - drag[1]) * 0.005));
+        drag = [event.clientX, event.clientY];
+      },
+      pointerup() { drag = null; },
+      pointercancel() { drag = null; },
+      lostpointercapture() { drag = null; },
     };
-    const keyUp = (event) => keys.delete(event.key.toLowerCase());
-    const blur = () => { keys.clear(); drag = null; };
-    const down = (event) => {
-      if (event.button !== 0 || current.current.perspective !== "inspection") return;
-      node.focus(); node.setPointerCapture(event.pointerId); drag = [event.clientX, event.clientY];
-    };
-    const move = (event) => {
-      if (!drag || current.current.perspective !== "inspection") return;
-      free.yaw -= (event.clientX - drag[0]) * 0.005;
-      free.pitch = Math.max(-1.54, Math.min(1.54, free.pitch - (event.clientY - drag[1]) * 0.005));
-      drag = [event.clientX, event.clientY];
-    };
-    const up = () => { drag = null; };
-    const wheel = (event) => {
+    for (const [type, handler] of Object.entries(handlers)) node.addEventListener(type, handler, { signal: events.signal });
+    node.addEventListener("wheel", (event) => {
       if (current.current.perspective !== "inspection" || current.current.projection !== "orthographic") return;
       event.preventDefault();
       const episode = current.current.episode;
-      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? container.clientHeight : 1;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? height : 1;
       const delta = Math.max(-500, Math.min(500, event.deltaY * unit));
       free.span = Math.max(0.25, Math.min(Math.max(episode.width, episode.height, episode.wall_height, 1) * 32,
         free.span * Math.exp(delta * 0.0015)));
+    }, { passive: false, signal: events.signal });
+
+    const scene = new Scene();
+    scene.background = new Color(0x405984);
+    const light = new DirectionalLight(0xffffff, 0.8);
+    light.position.set(-2, 4, 1);
+    scene.add(new AmbientLight(0xffffff, 0.2), light);
+    const checker = new DataTexture(new Uint8Array([
+      140, 140, 140, 255, 89, 89, 89, 255, 89, 89, 89, 255, 140, 140, 140, 255,
+    ]), 2, 2);
+    checker.wrapS = checker.wrapT = RepeatWrapping;
+    checker.magFilter = checker.minFilter = NearestFilter;
+    checker.colorSpace = SRGBColorSpace; checker.needsUpdate = true;
+    const floor = new Mesh(new PlaneGeometry(1, 1), new MeshLambertMaterial({ map: checker, side: DoubleSide }));
+    floor.name = "floor"; floor.rotation.x = -Math.PI / 2;
+    const walls = new Mesh(new BufferGeometry(), new MeshLambertMaterial({ color: 0xbfccd9, side: DoubleSide }));
+    walls.name = "walls";
+    const outlines = new LineSegments2(new LineSegmentsGeometry(), new Line2NodeMaterial({
+      color: 0x090c0f, linewidth: 2, worldUnits: false, depthWrite: false,
+      polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
+    }));
+    outlines.name = "wall outlines"; outlines.renderOrder = 1;
+    const arrow = new BufferGeometry().setAttribute("position", new Float32BufferAttribute([
+      0, 0.08, 0.34, -0.19, 0.08, -0.18, 0.19, 0.08, -0.18,
+    ], 3));
+    const robot = new Mesh(arrow, new MeshBasicMaterial({ color: 0xffa31f, side: DoubleSide }));
+    robot.name = "robot";
+    scene.add(floor, walls, outlines, robot);
+    const perspectiveCamera = new PerspectiveCamera(60, 1, 0.01, 100);
+    const orthographicCamera = new OrthographicCamera(-1, 1, 1, -1, 0.01, 100);
+    const updateEpisode = (episode) => {
+      const geometry = wallGeometry(episode);
+      walls.geometry.dispose(); walls.geometry = geometry.walls;
+      outlines.geometry.dispose(); outlines.geometry = geometry.edges;
+      floor.scale.set(episode.width, episode.height, 1);
+      floor.position.set(episode.width / 2, 0, episode.height / 2);
+      checker.repeat.set(episode.width / 2, -episode.height / 2); checker.offset.y = episode.height / 2;
+      renderedEpisode = episode;
     };
-    node.addEventListener("keydown", keyDown); node.addEventListener("keyup", keyUp);
-    node.addEventListener("blur", blur); node.addEventListener("pointerdown", down);
-    node.addEventListener("pointermove", move); node.addEventListener("pointerup", up);
-    node.addEventListener("pointercancel", up); node.addEventListener("lostpointercapture", up);
-    node.addEventListener("wheel", wheel, { passive: false });
 
     const start = async () => {
       try {
-        if (!window.isSecureContext || !navigator.gpu) {
-          throw new Error("WebGPU needs a supported browser and secure context. Open localhost through an SSH port forward, or use HTTPS. No WebGL fallback is used.");
-        }
-        const adapter = await navigator.gpu.requestAdapter();
-        if (!adapter) throw new Error("No WebGPU adapter available. Enable browser GPU support or use a WebGPU-capable device. No WebGL fallback is used.");
-        if (disposed) return;
-        device = await adapter.requestDevice();
-        if (disposed) { device.destroy(); return; }
-        device.lost.then((info) => { if (!disposed) fail(`WebGPU device lost: ${info.message || info.reason}. Reload to retry.`); });
-        device.addEventListener("uncapturederror", (event) => fail(`WebGPU error: ${event.error.message}`));
-        context = node.getContext("webgpu");
-        if (!context) throw new Error("This browser could not create a WebGPU canvas.");
-        const format = navigator.gpu.getPreferredCanvasFormat();
-        context.configure({ device, format, alphaMode: "opaque" });
-        uniformBuffer = device.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-        const layout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }] });
-        const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
-        const module = device.createShaderModule({ code: SHADER });
-        const mesh = await device.createRenderPipelineAsync({
-          layout: pipelineLayout,
-          vertex: { module, entryPoint: "meshVertex", buffers: [{ arrayStride: 40, attributes: [
-            { shaderLocation: 0, offset: 0, format: "float32x3" }, { shaderLocation: 1, offset: 12, format: "float32x3" },
-            { shaderLocation: 2, offset: 24, format: "float32x3" }, { shaderLocation: 3, offset: 36, format: "float32" },
-          ] }] },
-          fragment: { module, entryPoint: "meshFragment", targets: [{ format }] },
-          primitive: { topology: "triangle-list", cullMode: "none" },
-          depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
-        });
-        if (disposed) return;
-        const sky = await device.createRenderPipelineAsync({ layout: pipelineLayout,
-          vertex: { module, entryPoint: "skyVertex" }, fragment: { module, entryPoint: "skyFragment", targets: [{ format }] },
-          primitive: { topology: "triangle-list" }, depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "always" },
-        });
-        if (disposed) return;
-        const outlines = await device.createRenderPipelineAsync({
-          layout: pipelineLayout,
-          vertex: { module, entryPoint: "edgeVertex", buffers: [{ arrayStride: 24, stepMode: "instance", attributes: [
-            { shaderLocation: 0, offset: 0, format: "float32x3" },
-            { shaderLocation: 1, offset: 12, format: "float32x3" },
-          ] }] },
-          fragment: { module, entryPoint: "edgeFragment", targets: [{ format }] },
-          primitive: { topology: "triangle-list", cullMode: "none" },
-          // Surface edges pass without writing depth; the small bias avoids z-fighting.
-          depthStencil: { format: "depth24plus", depthWriteEnabled: false, depthCompare: "less-equal", depthBias: -2 },
-        });
-        if (disposed) return;
-        const binding = device.createBindGroup({ layout, entries: [{ binding: 0, resource: { buffer: uniformBuffer } }] });
-        let dirty = true;
-        observer = new ResizeObserver(() => { dirty = true; }); observer.observe(container);
-        let previousMode = "", strokeX = 0, strokeY = 0;
-        const values = new Float32Array(28);
+        if (!window.isSecureContext || !navigator.gpu) throw new Error("WebGPU requires a supported browser over HTTPS or localhost.");
+        renderer = new WebGPURenderer({ canvas: node, alpha: false, antialias: true });
+        await renderer.init(); initialized = true;
+        if (disposed) { await renderer.dispose(); initialized = false; return; }
+        if (!renderer.backend.isWebGPUBackend) throw new Error("This browser could not initialize WebGPU. A WebGL fallback is not used.");
+        renderer.onDeviceLost = (info) => fail(`WebGPU device lost: ${info.message || info.reason}. Reload to retry.`);
+        updateEpisode(current.current.episode);
+        await renderer.compileAsync(scene, perspectiveCamera);
+        const maxSize = renderer.backend.device.limits.maxTextureDimension2D;
         const draw = (time) => {
-          if (disposed) return;
+          if (disposed || failed) return;
           try {
-            const state = current.current;
-            const { episode, poses } = state;
-            if (episode !== renderedEpisode) {
-              const { vertices, edges } = geometry(episode);
-              // Keep the device, pipelines and camera; only upload the next maze.
-              if (!vertexBuffer || vertexBuffer.size < vertices.byteLength) {
-                vertexBuffer?.destroy();
-                vertexBuffer = device.createBuffer({ size: vertices.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-              }
-              if (!edgeBuffer || edgeBuffer.size < Math.max(24, edges.byteLength)) {
-                edgeBuffer?.destroy();
-                edgeBuffer = device.createBuffer({ size: Math.max(24, edges.byteLength), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-              }
-              device.queue.writeBuffer(vertexBuffer, 0, vertices);
-              device.queue.writeBuffer(edgeBuffer, 0, edges);
-              vertexCount = vertices.length / 10; edgeCount = edges.length / 6;
-              renderedEpisode = episode;
-            }
-            const orthographic = state.perspective === "inspection" && state.projection === "orthographic";
-            const projectionName = orthographic ? "orthographic" : "perspective";
-            if (node.dataset.projection !== projectionName) node.dataset.projection = projectionName;
-            const mode = `${state.perspective}:${state.pixelated}`;
-            if (dirty || previousMode !== mode) {
-              const { width, height } = container.getBoundingClientRect();
-              const square = Math.max(1, Math.floor(Math.min(width, height)));
-              const cssWidth = state.perspective === "agent" ? square : Math.max(1, Math.floor(width));
-              const cssHeight = state.perspective === "agent" ? square : Math.max(1, Math.floor(height));
-              const low = state.perspective === "agent" && state.pixelated;
-              const ratio = Math.min(window.devicePixelRatio || 1, 2);
-              const limit = device.limits.maxTextureDimension2D;
-              const bufferWidth = low ? 64 : Math.min(limit, Math.max(1, Math.round(cssWidth * ratio)));
-              const bufferHeight = low ? 64 : Math.min(limit, Math.max(1, Math.round(cssHeight * ratio)));
-              if (!depth || node.width !== bufferWidth || node.height !== bufferHeight) {
-                if (node.width !== bufferWidth) node.width = bufferWidth;
-                if (node.height !== bufferHeight) node.height = bufferHeight;
-                depth?.destroy();
-                depth = device.createTexture({ size: [bufferWidth, bufferHeight], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
-              }
-              node.style.width = `${cssWidth}px`; node.style.height = `${cssHeight}px`;
-              // Two CSS pixels across, independent of zoom and backing resolution.
-              strokeX = 2 / cssWidth; strokeY = 2 / cssHeight;
-              node.style.imageRendering = low ? "pixelated" : "auto";
-              node.dataset.view = state.perspective === "agent" ? (low ? "agent64" : "agent-full") : "inspection";
-              previousMode = mode; dirty = false;
-            }
+            const state = current.current, { episode, poses } = state;
+            if (episode !== renderedEpisode) updateEpisode(episode);
             if (state.resetKey !== lastReset) { free = overview(episode); lastReset = state.resetKey; keys.clear(); }
+            const agent = state.perspective === "agent", lowResolution = agent && state.pixelated;
+            const orthographic = !agent && state.projection === "orthographic";
+            const cssWidth = Math.max(1, agent ? Math.min(width, height) : width);
+            const cssHeight = Math.max(1, agent ? cssWidth : height);
+            const renderWidth = lowResolution ? 64 : cssWidth, renderHeight = lowResolution ? 64 : cssHeight;
+            const ratio = lowResolution ? 1 : Math.min(window.devicePixelRatio || 1, 2, maxSize / Math.max(renderWidth, renderHeight));
+            // Three's resize APIs clear the canvas even for unchanged dimensions.
+            if (renderWidth !== sizedWidth || renderHeight !== sizedHeight || ratio !== sizedRatio) {
+              renderer.setDrawingBufferSize(renderWidth, renderHeight, ratio);
+              sizedWidth = renderWidth; sizedHeight = renderHeight; sizedRatio = ratio;
+            }
+            const styleWidth = `${cssWidth}px`, styleHeight = `${cssHeight}px`;
+            if (node.style.width !== styleWidth) node.style.width = styleWidth;
+            if (node.style.height !== styleHeight) node.style.height = styleHeight;
+            const imageRendering = lowResolution ? "pixelated" : "auto";
+            if (node.style.imageRendering !== imageRendering) node.style.imageRendering = imageRendering;
+            const view = agent ? lowResolution ? "agent64" : "agent-full" : "inspection";
+            const cameraProjection = orthographic ? "orthographic" : "perspective";
+            if (node.dataset.view !== view) node.dataset.view = view;
+            if (node.dataset.projection !== cameraProjection) node.dataset.projection = cameraProjection;
+
             const delta = Math.min((time - (lastTime || time)) / 1000, 0.05); lastTime = time;
             const pose = state.interpolate ? interpolatedPoseAt(poses, state.playhead.current) : poseAt(poses, state.step);
-            let eye, forward;
-            if (state.perspective === "agent") {
+            const camera = orthographic ? orthographicCamera : perspectiveCamera;
+            if (agent) {
               const angle = pose.heading * Math.PI / 2;
-              const [dx, dz] = Number.isInteger(pose.heading) ? DIRECTIONS[pose.heading] : [Math.sin(angle), Math.cos(angle)];
-              eye = [pose.x + 0.5, episode.eye_height, pose.z + 0.5]; forward = [dx, 0, dz];
-              keys.clear();
+              camera.position.set(pose.x + 0.5, episode.eye_height, pose.z + 0.5);
+              target.set(Math.sin(angle), 0, Math.cos(angle)); keys.clear();
             } else {
               const speed = delta * (keys.has("shift") ? 8 : 3);
-              const f = (keys.has("w") ? 1 : 0) - (keys.has("s") ? 1 : 0);
-              const r = (keys.has("d") ? 1 : 0) - (keys.has("a") ? 1 : 0);
-              free.position[0] += (Math.sin(free.yaw) * f - Math.cos(free.yaw) * r) * speed;
-              free.position[2] += (Math.cos(free.yaw) * f + Math.sin(free.yaw) * r) * speed;
-              free.position[1] += ((keys.has("e") ? 1 : 0) - (keys.has("q") ? 1 : 0)) * speed;
-              eye = free.position;
-              forward = [Math.sin(free.yaw) * Math.cos(free.pitch), Math.sin(free.pitch), Math.cos(free.yaw) * Math.cos(free.pitch)];
+              const forward = Number(keys.has("w")) - Number(keys.has("s"));
+              const right = Number(keys.has("d")) - Number(keys.has("a"));
+              free.position.x += (Math.sin(free.yaw) * forward - Math.cos(free.yaw) * right) * speed;
+              free.position.z += (Math.cos(free.yaw) * forward + Math.sin(free.yaw) * right) * speed;
+              free.position.y += (Number(keys.has("e")) - Number(keys.has("q"))) * speed;
+              camera.position.copy(free.position);
+              target.set(Math.sin(free.yaw) * Math.cos(free.pitch), Math.sin(free.pitch), Math.cos(free.yaw) * Math.cos(free.pitch));
             }
-            // Original camera convention: right = cross(forward, world-up).
-            const horizontal = Math.hypot(forward[0], forward[2]);
-            const right = [-forward[2] / horizontal, 0, forward[0] / horizontal];
-            const upVector = [right[1] * forward[2] - right[2] * forward[1], right[2] * forward[0] - right[0] * forward[2], right[0] * forward[1] - right[1] * forward[0]];
-            values.set([...eye, 0, ...right, 0, ...upVector, 0, ...forward, 0, node.width / node.height,
-              orthographic ? free.span / 2 : Math.tan(Math.PI / 6), 0.01,
-              Math.max(100, episode.width * 8, episode.height * 8, Math.hypot(...eye) * 4),
-              pose.x + 0.5, episode.eye_height, pose.z + 0.5, pose.heading,
-              state.perspective === "inspection" ? 1 : 0, orthographic ? 1 : 0,
-              strokeX, strokeY]);
-            device.queue.writeBuffer(uniformBuffer, 0, values);
-            const encoder = device.createCommandEncoder();
-            const pass = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: "clear", storeOp: "store" }],
-              depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: "store" } });
-            pass.setBindGroup(0, binding); pass.setPipeline(sky); pass.draw(3);
-            pass.setPipeline(mesh); pass.setVertexBuffer(0, vertexBuffer); pass.draw(vertexCount);
-            if (!(state.perspective === "agent" && state.pixelated)) {
-              pass.setPipeline(outlines); pass.setVertexBuffer(0, edgeBuffer); pass.draw(6, edgeCount);
+            camera.lookAt(target.add(camera.position));
+            const aspect = cssWidth / cssHeight;
+            const far = Math.max(100, episode.width * 8, episode.height * 8, camera.position.length() * 4);
+            if (orthographic) {
+              const zoom = 2 / free.span;
+              if (camera.right !== aspect || camera.zoom !== zoom || camera.far !== far) {
+                camera.left = -aspect; camera.right = aspect; camera.zoom = zoom; camera.far = far;
+                camera.updateProjectionMatrix();
+              }
+            } else if (camera.aspect !== aspect || camera.far !== far) {
+              camera.aspect = aspect; camera.far = far; camera.updateProjectionMatrix();
             }
-            pass.end();
-            device.queue.submit([encoder.finish()]);
-            if (node.dataset.renderer !== "webgpu") { node.dataset.renderer = "webgpu"; setStatus("WebGPU ready"); }
+            robot.visible = !agent; outlines.visible = !lowResolution;
+            robot.position.set(pose.x + 0.5, episode.eye_height, pose.z + 0.5);
+            robot.rotation.y = pose.heading * Math.PI / 2;
+            renderer.render(scene, camera);
+            if (node.dataset.renderer !== "webgpu") { node.dataset.renderer = "webgpu"; setStatus("WebGPU ready · Three.js"); }
             frame = requestAnimationFrame(draw);
           } catch (reason) { fail(reason.message); }
         };
-        frame = requestAnimationFrame(draw);
+        if (!disposed && !failed) frame = requestAnimationFrame(draw);
       } catch (reason) { fail(reason.message); }
     };
     start();
     return () => {
-      disposed = true; cancelAnimationFrame(frame); observer?.disconnect(); keys.clear();
-      node.removeEventListener("keydown", keyDown); node.removeEventListener("keyup", keyUp);
-      node.removeEventListener("blur", blur); node.removeEventListener("pointerdown", down); node.removeEventListener("pointermove", move);
-      node.removeEventListener("pointerup", up); node.removeEventListener("pointercancel", up); node.removeEventListener("lostpointercapture", up);
-      node.removeEventListener("wheel", wheel);
-      delete node.dataset.renderer; delete node.dataset.view;
-      delete node.dataset.projection;
-      depth?.destroy(); vertexBuffer?.destroy(); edgeBuffer?.destroy(); uniformBuffer?.destroy(); context?.unconfigure(); device?.destroy();
+      disposed = true; cancelAnimationFrame(frame); observer.disconnect(); events.abort(); keys.clear();
+      delete node.dataset.renderer; delete node.dataset.view; delete node.dataset.projection;
+      scene.traverse((object) => { object.geometry?.dispose(); object.material?.dispose(); });
+      checker.dispose();
+      if (initialized) { initialized = false; void renderer.dispose(); }
     };
   }, []);
 
