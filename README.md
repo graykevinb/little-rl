@@ -483,18 +483,38 @@ it does not train a policy. Recording directories must be new, with names contai
 only letters, digits, dots, underscores or hyphens and starting with a letter or
 digit. Existing recordings are never overwritten or implicitly resumed.
 
-The **Maze replays** tab works independently of metric runs. Open `/replays` to
-browse the catalog without selecting a recording first, or `/replays/<id>` to
-open one directly. Select an episode/world, play or pause, change playback speed,
-scrub to an exact step, or click an action. Step zero is spawn; step N is the
-state after action N.
-**Follow newest completed episodes** polls every four seconds while visible.
+The **Maze replays** tab works independently of metric runs. Opening `/replays`
+automatically opens the most recently updated recording with completed episodes
+and selects its last episode. `/replays/<id>` opens that recording at its last
+episode instead. Recording order uses the committed index's modification time.
+Manual episode selections survive Refresh; **Follow newest completed episodes**
+is opt-in and polls every four seconds while visible.
+
+The **Episode overview** above the maze plots one terminal value per completed
+episode. Its **Metric** dropdown selects episode return, explored cells,
+collisions, or action count. Click/drag the graph, use its arrow keys, or move the
+**Episode** slider to select a world. Selection pauses playback, disables follow,
+and resets to spawn. The cursor and slider stay synchronized; episode positions
+on the graph are zero-based. The existing step timeline still scrubs within the
+selected episode: step zero is spawn; step N is the state after action N.
+
+Overview metrics are reconstructed on demand from the saved topology/actions,
+not collected from training. The server caches one recording's summaries and
+extends the cache for newly committed episodes; no recording-format changes or
+additional per-step data/readbacks are required.
+
+Switching episodes keeps the current scene visible while the replacement loads.
+The canvas, GPU device and pipelines persist; new maze geometry is uploaded for
+the next frame without clearing the background. Free-fly position, orientation
+and orthographic zoom are preserved; **Reset / overview** reframes the maze.
+Within-episode playback controls pause during loading, and rapid episode changes
+cancel obsolete requests so only the latest selection is displayed.
 
 The desktop workspace fits the viewport: renderer and playback controls on the
 left, graphs on the right, and scrollable action history filling the remaining
 height directly below the graphs, down to the page's bottom padding. Large
 training graph collections scroll within their panel. Expand **Recording** to
-choose a recording/world or change follow mode; expand **Camera controls** for
+choose a recording or change follow mode; expand **Camera controls** for
 keyboard/mouse help. Narrow screens stack the panels and scroll normally.
 
 The right-side **Action history**, beneath the graphs, is independently scrollable
@@ -506,7 +526,7 @@ first-visit, step-cost and collision rules as `MazeDynamics`; recordings need no
 additional per-step data. Long histories render only the visible rows, and the
 panel stacks below the viewer on narrow screens.
 
-**Replay graphs** share the same React chart components as the metrics-only view.
+**Right-hand replay graphs** share the same React chart components as the metrics-only view.
 Their cursor line and small dot follow the current replay step. Click or drag a
 graph to seek (including across worlds on a training timeline); playback pauses,
 and the current robot member is retained where available. Arrow keys seek one

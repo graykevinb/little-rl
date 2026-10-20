@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
-from interpret.replay import public_entry, read_episode, read_index
+from interpret.replay import ReplayReader, public_entry, read_episode, read_index
 
 RUNS_DIR = Path(__file__).resolve().parent / "runs"
 DIST_DIR = Path(__file__).resolve().parent / "frontend" / "dist"
@@ -148,6 +148,40 @@ def list_runs(runs_dir: Path) -> list[dict]:
     return found
 
 
+class ReplayMetricsCache:
+    """Keep only the current recording, extending an unchanged committed prefix."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._path = None
+        self._identity = None
+        self._revisions = ()
+        self._entries = []
+        self._summaries = []
+
+    def get(self, directory):
+        with self._lock, ReplayReader(directory) as recording:
+            stats = (recording.data_stat, recording.index_stat)
+            identity = tuple((stat.st_dev, stat.st_ino) for stat in stats)
+            revisions = tuple((stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns) for stat in stats)
+            entries = recording.entries
+            reusable = (
+                directory == self._path and identity == self._identity
+                and len(entries) >= len(self._entries) and entries[:len(self._entries)] == self._entries
+                and all(new == old or new[0] > old[0] for old, new in zip(self._revisions, revisions))
+            )
+            start = len(self._entries) if reusable else 0
+            summaries = self._summaries if reusable else []
+            if start < len(entries):
+                summaries = summaries + recording.summaries(start)
+            self._path = directory
+            self._identity = identity
+            self._revisions = revisions
+            self._entries = entries
+            self._summaries = summaries
+            return summaries
+
+
 def create_app(runs_dir: Path = RUNS_DIR, dist_dir: Path = DIST_DIR,
                replays_dir: Path = REPLAYS_DIR) -> Flask:
     runs_dir.mkdir(parents=True, exist_ok=True)
@@ -156,6 +190,7 @@ def create_app(runs_dir: Path = RUNS_DIR, dist_dir: Path = DIST_DIR,
     app.config["DIST_DIR"] = dist_dir
     app.config["HUB"] = Hub()
     app.config["REPLAYS_DIR"] = Path(replays_dir)
+    replay_metrics_cache = ReplayMetricsCache()
 
     def replay_path(replay_id):
         root = app.config["REPLAYS_DIR"].resolve()
@@ -169,14 +204,16 @@ def create_app(runs_dir: Path = RUNS_DIR, dist_dir: Path = DIST_DIR,
         found = []
         root = app.config["REPLAYS_DIR"]
         if root.is_dir():
-            for path in sorted(root.iterdir()):
+            for path in root.iterdir():
                 if not _ID.fullmatch(path.name) or not path.is_dir() or path.is_symlink():
                     continue
                 try:
-                    found.append({"id": path.name, "episodes": len(read_index(path))})
+                    count = len(read_index(path))
+                    found.append(((path / "index.jsonl").stat().st_mtime_ns, {"id": path.name, "episodes": count}))
                 except (OSError, ValueError, KeyError, TypeError):
                     continue
-        return jsonify(found)
+        found.sort(key=lambda item: (-item[0], item[1]["id"]))
+        return jsonify([item for _, item in found])
 
     @app.get("/api/replays/<replay_id>")
     def replay_summary(replay_id):
@@ -184,6 +221,13 @@ def create_app(runs_dir: Path = RUNS_DIR, dist_dir: Path = DIST_DIR,
             entries = read_index(replay_path(replay_id))
             return jsonify({"id": replay_id, "episodes": [public_entry(entry) for entry in entries]})
         except (OSError, ValueError, KeyError, TypeError):
+            abort(404)
+
+    @app.get("/api/replays/<replay_id>/metrics")
+    def replay_metrics(replay_id):
+        try:
+            return jsonify({"id": replay_id, "episodes": replay_metrics_cache.get(replay_path(replay_id))})
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
             abort(404)
 
     @app.get("/api/replays/<replay_id>/episodes/<int:episode_index>")

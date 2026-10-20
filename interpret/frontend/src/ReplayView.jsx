@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { NavLink, useParams } from "react-router-dom";
+import { NavLink, useNavigate, useParams } from "react-router-dom";
 import ReplayCanvas from "./ReplayCanvas.jsx";
 import ActionHistory from "./ActionHistory.jsx";
 import ReplayGraphs from "./ReplayGraphs.jsx";
+import EpisodeOverview from "./EpisodeOverview.jsx";
 import { ACTION_NAMES, HEADING_NAMES, poseAt, reconstructEpisode } from "./replay.js";
 
 async function fetchJSON(path, signal) {
@@ -13,6 +14,7 @@ async function fetchJSON(path, signal) {
 
 export default function ReplayView() {
   const { id } = useParams();
+  const navigate = useNavigate();
   const [recordings, setRecordings] = useState([]);
   const [metadata, setMetadata] = useState(null);
   const [episodeIndex, setEpisodeIndex] = useState(null);
@@ -27,6 +29,7 @@ export default function ReplayView() {
   const [step, setStep] = useState(0);
   const playhead = useRef(0);
   const pendingSeek = useRef(null);
+  const loadedRecording = useRef(null);
   const [interpolate, setInterpolate] = useState(true);
   const [speed, setSpeed] = useState(10);
   const [perspective, setPerspective] = useState("inspection");
@@ -49,11 +52,22 @@ export default function ReplayView() {
         ]);
         if (controller.signal.aborted) return;
         setRecordings(list); setMetadata(detail); setCatalogError("");
+        if (!id) {
+          const newest = list.find((recording) => recording.episodes > 0);
+          if (newest) {
+            loadedRecording.current = null;
+            pendingSeek.current = null;
+            navigate(`/replays/${encodeURIComponent(newest.id)}`, { replace: true });
+            return;
+          }
+        }
+        const sameRecording = loadedRecording.current === id;
+        loadedRecording.current = id;
         const episodes = detail?.episodes || [];
         setEpisodeIndex((previous) => {
           if (!episodes.length) return null;
-          if (followRef.current) return episodes.at(-1).index;
-          return episodes.some((episode) => episode.index === previous) ? previous : episodes[0].index;
+          if (followRef.current || !sameRecording) return episodes.at(-1).index;
+          return episodes.some((episode) => episode.index === previous) ? previous : episodes.at(-1).index;
         });
       } catch (reason) {
         if (!controller.signal.aborted) setCatalogError(reason.message);
@@ -67,15 +81,15 @@ export default function ReplayView() {
     };
     load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [id, refresh, follow]);
+  }, [id, refresh, follow, navigate]);
 
   useEffect(() => {
     const controller = new AbortController();
-    const pending = pendingSeek.current;
-    const requested = pending && pending.recordingId === id && pending.index === episodeIndex ? pending : null;
-    setSelected(null); setEpisodeError(""); setStep(requested?.step ?? 0); setPlaying(false);
-    playhead.current = requested?.step ?? 0;
-    if (!id || episodeIndex == null || metadata?.id !== id) { setEpisodeLoading(false); return () => controller.abort(); }
+    setEpisodeError(""); setPlaying(false);
+    if (!id || episodeIndex == null || metadata?.id !== id) {
+      setSelected(null); setStep(0); playhead.current = 0; setEpisodeLoading(false);
+      return () => controller.abort();
+    }
     setEpisodeLoading(true);
     fetchJSON(`/api/replays/${encodeURIComponent(id)}/episodes/${episodeIndex}`, controller.signal)
       .then((episode) => {
@@ -93,8 +107,9 @@ export default function ReplayView() {
     return () => controller.abort();
   }, [id, episodeIndex, metadata?.id, refresh]);
 
+  const switchingEpisode = episodeLoading || selected?.episode.index !== episodeIndex;
   useEffect(() => {
-    if (!playing || !selected) return;
+    if (!playing || !selected || switchingEpisode) return;
     let frame, previous;
     const advance = (time) => {
       if (previous != null && !document.hidden) {
@@ -106,12 +121,13 @@ export default function ReplayView() {
     };
     frame = requestAnimationFrame(advance);
     return () => cancelAnimationFrame(frame);
-  }, [playing, selected, speed]);
+  }, [playing, selected, speed, switchingEpisode]);
 
   const total = selected?.episode.actions.length || 0;
   useEffect(() => { if (step >= total) setPlaying(false); }, [step, total]);
   useEffect(() => { document.title = id ? `interpret · replay ${id}` : "interpret · replays"; }, [id]);
   const seek = (value) => {
+    if (switchingEpisode) return;
     setPlaying(false);
     if (Number.isFinite(value)) {
       playhead.current = Math.max(0, Math.min(total, Math.trunc(value)));
@@ -120,7 +136,16 @@ export default function ReplayView() {
   };
   const episodes = metadata?.id === id ? (metadata?.episodes || []) : [];
   const pose = selected ? poseAt(selected.poses, step) : null;
+  const selectEpisode = (index) => {
+    if (!episodes.some((episode) => episode.index === index)) return;
+    pendingSeek.current = null;
+    setFollow(false);
+    if (selected?.episode.index === index) seek(0);
+    else setPlaying(false);
+    setEpisodeIndex(index);
+  };
   const seekGraph = (index, position) => {
+    if (switchingEpisode) return;
     const entry = episodes.find((item) => item.index === index);
     if (!entry || !Number.isFinite(position)) return;
     const target = Math.max(0, Math.min(entry.steps, Math.round(position)));
@@ -130,7 +155,7 @@ export default function ReplayView() {
       seek(target);
     } else {
       pendingSeek.current = { recordingId: id, index, step: target };
-      playhead.current = target; setStep(target); setEpisodeIndex(index);
+      setEpisodeIndex(index);
     }
   };
 
@@ -154,22 +179,14 @@ export default function ReplayView() {
       <div className="replay-selection">
         <label className="check-label"><input type="checkbox" checked={follow} onChange={(event) => setFollow(event.target.checked)} /> Follow newest completed episodes</label>
         <small className="muted">{follow ? "Refreshes every 4 seconds while this tab is visible; selects and plays the newest completed world." : "Refresh manually, or enable follow for newly completed worlds."}</small>
-        {id ? <>
-          <label htmlFor="replay-episode">Episode / world</label>
-          <select id="replay-episode" value={episodeIndex ?? ""} disabled={!episodes.length} onChange={(event) => { setFollow(false); setEpisodeIndex(Number(event.target.value)); }}>
-            {!episodes.length && <option value="">No completed episodes</option>}
-            {episodes.map((episode) => <option value={episode.index} key={episode.index}>
-              Episode {episode.index} · batch {episode.batch} / member {episode.member} · {episode.width}×{episode.height} · {episode.steps} actions
-            </option>)}
-          </select>
-        </> : <p>Select a recording to inspect its worlds. Metric runs are not required.</p>}
       </div>
     </div>
     </details>
     {catalogError && <p role="alert" className="stream-off">{catalogError}</p>}
-    {episodeLoading && <p role="status">Loading episode and reconstructing poses…</p>}
     {episodeError && <p role="alert" className="stream-off">{episodeError} Use Refresh recordings to retry.</p>}
     {id && !loading && !episodes.length && !catalogError && <p className="muted">This recording has no completed worlds yet.</p>}
+    {id && episodes.length > 0 && <EpisodeOverview recordingId={id} entries={episodes}
+      episodeIndex={episodeIndex} onSelect={selectEpisode} />}
     {id && episodes.length > 0 && <div className="replay-workspace">
       {selected && <div className="replay-scene">
       <div className="replay-toolbar">
@@ -188,30 +205,30 @@ export default function ReplayView() {
         <label className="check-label"><input type="checkbox" checked={interpolate} onChange={(event) => setInterpolate(event.target.checked)} /> Interpolate steps</label>
         <span className="muted">Agent camera: FOV 60°, square image; disable 64×64 for full resolution.</span>
       </div>
-      <ReplayCanvas episode={selected.episode} poses={selected.poses} step={step} playhead={playhead} interpolate={interpolate} perspective={perspective} projection={projection} pixelated={pixelated} resetKey={resetKey} />
+      <ReplayCanvas episode={selected.episode} poses={selected.poses} step={step} playhead={playhead} interpolate={interpolate} perspective={perspective} projection={projection} pixelated={pixelated} resetKey={resetKey} loading={switchingEpisode && !episodeError} />
       <details className="replay-help"><summary>Camera controls</summary><p>Focus the canvas: <kbd>WASD</kbd> move, <kbd>Q</kbd>/<kbd>E</kbd> down/up, <kbd>Shift</kbd> faster; drag to look. Scroll to zoom in orthographic mode. Orange arrow marks the robot and heading. Camera motion does not change replay state.</p></details>
       <div className="replay-transport" aria-label="Replay playback">
-        <button type="button" onClick={() => seek(0)} disabled={!step}>First</button>
-        <button type="button" aria-label="Previous step" onClick={() => seek(step - 1)} disabled={!step}>−1 step</button>
-        <button type="button" onClick={() => { if (!playing && step === total) { playhead.current = 0; setStep(0); } setPlaying(!playing); }} disabled={!total}>{playing ? "Pause" : "Play"}</button>
-        <button type="button" aria-label="Next step" onClick={() => seek(step + 1)} disabled={step === total}>+1 step</button>
-        <button type="button" onClick={() => seek(total)} disabled={step === total}>Last</button>
+        <button type="button" onClick={() => seek(0)} disabled={switchingEpisode || !step}>First</button>
+        <button type="button" aria-label="Previous step" onClick={() => seek(step - 1)} disabled={switchingEpisode || !step}>−1 step</button>
+        <button type="button" onClick={() => { if (!playing && step === total) { playhead.current = 0; setStep(0); } setPlaying(!playing); }} disabled={switchingEpisode || !total}>{playing ? "Pause" : "Play"}</button>
+        <button type="button" aria-label="Next step" onClick={() => seek(step + 1)} disabled={switchingEpisode || step === total}>+1 step</button>
+        <button type="button" onClick={() => seek(total)} disabled={switchingEpisode || step === total}>Last</button>
         <label htmlFor="replay-speed">Speed
           <select id="replay-speed" value={speed} onChange={(event) => setSpeed(Number(event.target.value))}>
             {[1, 2, 5, 10, 30, 60, 120].map((value) => <option key={value} value={value}>{value} steps/s</option>)}
           </select>
         </label>
         <label htmlFor="replay-step">Exact step
-          <input id="replay-step" type="number" min={0} max={total} step={1} value={step} onChange={(event) => seek(event.target.valueAsNumber)} />
+          <input id="replay-step" type="number" min={0} max={total} step={1} value={step} disabled={switchingEpisode} onChange={(event) => seek(event.target.valueAsNumber)} />
         </label>
         <span>/ {total}</span>
       </div>
       <label className="scrub-label" htmlFor="replay-scrubber">Step timeline (0 is spawn; each action produces the next step)</label>
-      <input id="replay-scrubber" type="range" min={0} max={total} value={step} onChange={(event) => seek(Number(event.target.value))} />
+      <input id="replay-scrubber" type="range" min={0} max={total} value={step} disabled={switchingEpisode} onChange={(event) => seek(Number(event.target.value))} />
       <p className="pose-status" role="status">Step {step}: cell ({pose.x}, {pose.z}), heading {HEADING_NAMES[pose.heading]} · {step ? `${ACTION_NAMES[selected.episode.actions[step - 1]]}${pose.blocked ? " — blocked by wall or boundary" : ""}` : "Initial spawn"}</p>
       </div>}
       <div className="replay-insights">
-        <ReplayGraphs recordingId={id} entries={episodes} episodeIndex={episodeIndex}
+        <ReplayGraphs recordingId={id} entries={episodes} episodeIndex={selected?.episode.index ?? episodeIndex}
           episode={selected?.episode} poses={selected?.poses} step={step} onSeek={seekGraph} />
         {selected && <ActionHistory episode={selected.episode} poses={selected.poses} step={step} onSeek={seek} />}
       </div>

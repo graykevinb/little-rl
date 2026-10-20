@@ -113,17 +113,18 @@ function overview(episode) {
     span: Math.hypot(...delta) * 2 * Math.tan(Math.PI / 6) };
 }
 
-export default function ReplayCanvas({ episode, poses, step, playhead, interpolate, perspective, projection, pixelated, resetKey }) {
+export default function ReplayCanvas({ episode, poses, step, playhead, interpolate, perspective, projection, pixelated, resetKey, loading = false }) {
   const host = useRef(null);
   const canvas = useRef(null);
-  const current = useRef({ step, playhead, interpolate, perspective, projection, pixelated, resetKey });
-  current.current = { step, playhead, interpolate, perspective, projection, pixelated, resetKey };
+  const current = useRef({ episode, poses, step, playhead, interpolate, perspective, projection, pixelated, resetKey });
+  current.current = { episode, poses, step, playhead, interpolate, perspective, projection, pixelated, resetKey };
   const [status, setStatus] = useState("Starting WebGPU…");
   const [error, setError] = useState("");
 
   useEffect(() => {
     let disposed = false, device, context, depth, vertexBuffer, edgeBuffer, uniformBuffer, observer, frame;
-    let free = overview(episode), lastTime = 0, lastReset = current.current.resetKey;
+    let free = overview(current.current.episode), lastTime = 0, lastReset = current.current.resetKey;
+    let renderedEpisode = null, vertexCount = 0, edgeCount = 0;
     let drag = null;
     const keys = new Set();
     const node = canvas.current;
@@ -157,6 +158,7 @@ export default function ReplayCanvas({ episode, poses, step, playhead, interpola
     const wheel = (event) => {
       if (current.current.perspective !== "inspection" || current.current.projection !== "orthographic") return;
       event.preventDefault();
+      const episode = current.current.episode;
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? container.clientHeight : 1;
       const delta = Math.max(-500, Math.min(500, event.deltaY * unit));
       free.span = Math.max(0.25, Math.min(Math.max(episode.width, episode.height, episode.wall_height, 1) * 32,
@@ -178,17 +180,12 @@ export default function ReplayCanvas({ episode, poses, step, playhead, interpola
         if (disposed) return;
         device = await adapter.requestDevice();
         if (disposed) { device.destroy(); return; }
-        device.lost.then((info) => { if (!disposed) fail(`WebGPU device lost: ${info.message || info.reason}. Switch episode or reload to retry.`); });
+        device.lost.then((info) => { if (!disposed) fail(`WebGPU device lost: ${info.message || info.reason}. Reload to retry.`); });
         device.addEventListener("uncapturederror", (event) => fail(`WebGPU error: ${event.error.message}`));
         context = node.getContext("webgpu");
         if (!context) throw new Error("This browser could not create a WebGPU canvas.");
         const format = navigator.gpu.getPreferredCanvasFormat();
         context.configure({ device, format, alphaMode: "opaque" });
-        const { vertices: data, edges } = geometry(episode);
-        vertexBuffer = device.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-        device.queue.writeBuffer(vertexBuffer, 0, data);
-        edgeBuffer = device.createBuffer({ size: Math.max(24, edges.byteLength), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-        device.queue.writeBuffer(edgeBuffer, 0, edges);
         uniformBuffer = device.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
         const layout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }] });
         const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
@@ -230,6 +227,23 @@ export default function ReplayCanvas({ episode, poses, step, playhead, interpola
           if (disposed) return;
           try {
             const state = current.current;
+            const { episode, poses } = state;
+            if (episode !== renderedEpisode) {
+              const { vertices, edges } = geometry(episode);
+              // Keep the device, pipelines and camera; only upload the next maze.
+              if (!vertexBuffer || vertexBuffer.size < vertices.byteLength) {
+                vertexBuffer?.destroy();
+                vertexBuffer = device.createBuffer({ size: vertices.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+              }
+              if (!edgeBuffer || edgeBuffer.size < Math.max(24, edges.byteLength)) {
+                edgeBuffer?.destroy();
+                edgeBuffer = device.createBuffer({ size: Math.max(24, edges.byteLength), usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+              }
+              device.queue.writeBuffer(vertexBuffer, 0, vertices);
+              device.queue.writeBuffer(edgeBuffer, 0, edges);
+              vertexCount = vertices.length / 10; edgeCount = edges.length / 6;
+              renderedEpisode = episode;
+            }
             const orthographic = state.perspective === "inspection" && state.projection === "orthographic";
             const projectionName = orthographic ? "orthographic" : "perspective";
             if (node.dataset.projection !== projectionName) node.dataset.projection = projectionName;
@@ -242,14 +256,18 @@ export default function ReplayCanvas({ episode, poses, step, playhead, interpola
               const low = state.perspective === "agent" && state.pixelated;
               const ratio = Math.min(window.devicePixelRatio || 1, 2);
               const limit = device.limits.maxTextureDimension2D;
-              node.width = low ? 64 : Math.min(limit, Math.max(1, Math.round(cssWidth * ratio)));
-              node.height = low ? 64 : Math.min(limit, Math.max(1, Math.round(cssHeight * ratio)));
+              const bufferWidth = low ? 64 : Math.min(limit, Math.max(1, Math.round(cssWidth * ratio)));
+              const bufferHeight = low ? 64 : Math.min(limit, Math.max(1, Math.round(cssHeight * ratio)));
+              if (!depth || node.width !== bufferWidth || node.height !== bufferHeight) {
+                if (node.width !== bufferWidth) node.width = bufferWidth;
+                if (node.height !== bufferHeight) node.height = bufferHeight;
+                depth?.destroy();
+                depth = device.createTexture({ size: [bufferWidth, bufferHeight], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+              }
               node.style.width = `${cssWidth}px`; node.style.height = `${cssHeight}px`;
               // Two CSS pixels across, independent of zoom and backing resolution.
               strokeX = 2 / cssWidth; strokeY = 2 / cssHeight;
               node.style.imageRendering = low ? "pixelated" : "auto";
-              depth?.destroy();
-              depth = device.createTexture({ size: [node.width, node.height], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
               node.dataset.view = state.perspective === "agent" ? (low ? "agent64" : "agent-full") : "inspection";
               previousMode = mode; dirty = false;
             }
@@ -287,9 +305,9 @@ export default function ReplayCanvas({ episode, poses, step, playhead, interpola
             const pass = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: "clear", storeOp: "store" }],
               depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: "store" } });
             pass.setBindGroup(0, binding); pass.setPipeline(sky); pass.draw(3);
-            pass.setPipeline(mesh); pass.setVertexBuffer(0, vertexBuffer); pass.draw(data.length / 10);
+            pass.setPipeline(mesh); pass.setVertexBuffer(0, vertexBuffer); pass.draw(vertexCount);
             if (!(state.perspective === "agent" && state.pixelated)) {
-              pass.setPipeline(outlines); pass.setVertexBuffer(0, edgeBuffer); pass.draw(6, edges.length / 6);
+              pass.setPipeline(outlines); pass.setVertexBuffer(0, edgeBuffer); pass.draw(6, edgeCount);
             }
             pass.end();
             device.queue.submit([encoder.finish()]);
@@ -311,11 +329,11 @@ export default function ReplayCanvas({ episode, poses, step, playhead, interpola
       delete node.dataset.projection;
       depth?.destroy(); vertexBuffer?.destroy(); edgeBuffer?.destroy(); uniformBuffer?.destroy(); context?.unconfigure(); device?.destroy();
     };
-  }, [episode, poses]);
+  }, []);
 
-  return <div className="replay-viewport" ref={host}>
+  return <div className="replay-viewport" ref={host} aria-busy={loading}>
     <canvas ref={canvas} tabIndex={0} aria-label="Maze reconstruction. Inspection controls: drag to look, W A S D to move, Q down, E up, Shift faster; orthographic wheel zoom." hidden={!!error} />
-    <span className="gpu-status" role="status">{status}</span>
+    <span className="gpu-status" role="status">{loading ? "Loading episode…" : status}</span>
     {error && <div className="gpu-error" role="alert"><h3>Cannot display WebGPU reconstruction</h3><p>{error}</p><p>The timeline and deterministic poses remain available below.</p></div>}
   </div>;
 }

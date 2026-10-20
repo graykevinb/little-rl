@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -133,24 +134,53 @@ class ReplayRecorder:
             self._error = error
 
 
+class ReplayReader:
+    """Read one committed index snapshot and its episodes from one binary handle."""
+
+    def __init__(self, directory: str | Path):
+        self.directory = Path(directory)
+
+    def __enter__(self):
+        self.data = (self.directory / "batches.bin").open("rb")
+        try:
+            if self.data.read(len(_MAGIC)) != _MAGIC:
+                raise ValueError("unsupported replay format")
+            self.data_stat = os.fstat(self.data.fileno())
+            self.entries = []
+            with (self.directory / "index.jsonl").open() as index:
+                self.index_stat = os.fstat(index.fileno())
+                for line in index:
+                    if not line.endswith("\n"):
+                        break
+                    chunk = json.loads(line)
+                    if chunk["version"] != 1:
+                        raise ValueError("unsupported replay version")
+                    if any(entry["end"] > self.data_stat.st_size for entry in chunk["episodes"]):
+                        break
+                    self.entries.extend(chunk["episodes"])
+            return self
+        except BaseException:
+            self.data.close()
+            raise
+
+    def __exit__(self, *_):
+        self.data.close()
+
+    def episode(self, entry):
+        offset, end = entry["offset"], entry["end"]
+        if not isinstance(offset, int) or not isinstance(end, int) or offset < len(_MAGIC) or end < offset:
+            raise ValueError("invalid replay episode bounds")
+        if self.data.tell() != offset:
+            self.data.seek(offset)
+        return _decode_episode(self.data.read(end - offset), entry)
+
+    def summaries(self, start=0):
+        return [_episode_summary(self.episode(entry)) for entry in self.entries[start:]]
+
+
 def read_index(directory: str | Path):
-    directory = Path(directory)
-    with (directory / "batches.bin").open("rb") as data:
-        if data.read(len(_MAGIC)) != _MAGIC:
-            raise ValueError("unsupported replay format")
-        size = os.fstat(data.fileno()).st_size
-    entries = []
-    with (directory / "index.jsonl").open() as index:
-        for line in index:
-            if not line.endswith("\n"):
-                break
-            chunk = json.loads(line)
-            if chunk["version"] != 1:
-                raise ValueError("unsupported replay version")
-            if any(entry["end"] > size for entry in chunk["episodes"]):
-                break
-            entries.extend(chunk["episodes"])
-    return entries
+    with ReplayReader(directory) as recording:
+        return recording.entries
 
 
 def public_entry(entry):
@@ -158,14 +188,22 @@ def public_entry(entry):
 
 
 def read_episode(directory: str | Path, index: int):
-    entries = read_index(directory)
-    if index < 0 or index >= len(entries):
-        raise IndexError(index)
-    entry = entries[index]
-    with (Path(directory) / "batches.bin").open("rb") as data:
-        data.seek(entry["offset"])
-        payload = data.read(entry["end"] - entry["offset"])
+    with ReplayReader(directory) as recording:
+        if index < 0 or index >= len(recording.entries):
+            raise IndexError(index)
+        return recording.episode(recording.entries[index])
+
+
+def _decode_episode(payload, entry):
+    if len(payload) < _HEADER.size:
+        raise ValueError("truncated replay episode header")
     width, height, steps, wall_height, heading = _HEADER.unpack_from(payload)
+    length = (_HEADER.size + ((height + 1) * width + 7) // 8
+              + (height * (width + 1) + 7) // 8 + (steps * 2 + 7) // 8)
+    if (width < 1 or height < 1 or heading > 3 or not math.isfinite(wall_height) or wall_height <= 0
+            or len(payload) != length or width != entry["width"] or height != entry["height"]
+            or steps != entry["steps"]):
+        raise ValueError("invalid replay episode payload")
     cursor = _HEADER.size
     def take(count, bits):
         nonlocal cursor
@@ -180,6 +218,42 @@ def read_episode(directory: str | Path, index: int):
             "vertical_walls": [[bool(v) for v in vertical[z * (width + 1):(z + 1) * (width + 1)]] for z in range(height)],
             "initial": {"x": 0, "z": 0, "heading": heading}, "eye_height": min(.5, wall_height / 2),
             "fov_degrees": 60, "actions": take(steps, 2)}
+
+
+# Match Float32Array assignment in reconstructEpisode, then sum as JS doubles.
+_STEP_REWARD = float(np.float32(-0.001))
+_NEW_CELL_REWARD = float(np.float32(1 - 0.001))
+_CRASH_REWARD = float(np.float32(-0.001 - 0.05))
+_DIRECTIONS = ((0, 1), (1, 0), (0, -1), (-1, 0))
+
+
+def _episode_summary(episode):
+    width, height = episode["width"], episode["height"]
+    horizontal, vertical = episode["horizontal_walls"], episode["vertical_walls"]
+    x, z, heading = 0, 0, episode["initial"]["heading"]
+    visited = {(x, z)}
+    episode_return = 0.0
+    crashes = 0
+    for action in episode["actions"]:
+        collision = False
+        if action >= 2:
+            heading = (heading + (1 if action == 2 else -1)) % 4
+        else:
+            direction = (heading + (2 if action == 1 else 0)) % 4
+            dx, dz = _DIRECTIONS[direction]
+            nx, nz = x + dx, z + dz
+            wall = (horizontal[z + 1][x] if direction == 0 else vertical[z][x + 1] if direction == 1
+                    else horizontal[z][x] if direction == 2 else vertical[z][x])
+            collision = not (0 <= nx < width and 0 <= nz < height and not wall)
+            if not collision:
+                x, z = nx, nz
+        first_visit = (x, z) not in visited
+        if first_visit:
+            visited.add((x, z))
+        crashes += collision
+        episode_return += _NEW_CELL_REWARD if first_visit else _CRASH_REWARD if collision else _STEP_REWARD
+    return {"index": episode["index"], "episode_return": episode_return,
+            "cells_explored": len(visited), "crashes": crashes, "steps": len(episode["actions"])}
 
 
 def main():
