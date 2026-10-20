@@ -482,14 +482,45 @@ and episode/world, play or pause, change playback speed, scrub to an exact step,
 or click an action. Step zero is spawn; step N is the state after action N.
 **Follow newest completed episodes** polls every four seconds while visible.
 
-The right-side **Action history** is independently scrollable and keeps the current
-step visible during playback or seeking. Click any row to seek. Each row shows its
+The desktop workspace fits the viewport: renderer and playback controls on the
+left, graphs on the right, and scrollable action history filling the remaining
+height directly below the graphs, down to the page's bottom padding. Large
+training graph collections scroll within their panel. Expand **Recording** to
+choose a recording/world or change follow mode; expand **Camera controls** for
+keyboard/mouse help. Narrow screens stack the panels and scroll normally.
+
+The right-side **Action history**, beneath the graphs, is independently scrollable
+and keeps the current step visible during playback or seeking. Click any row to seek. Each row shows its
 reconstructed reward: zero is gray, positive rewards blend toward green relative
 to the episode maximum, and negative rewards blend toward red relative to the
 episode minimum. Spawn is neutral and has no action reward. Rewards use the same
 first-visit, step-cost and collision rules as `MazeDynamics`; recordings need no
 additional per-step data. Long histories render only the visible rows, and the
 panel stacks below the viewer on narrow screens.
+
+**Replay graphs** share the same React chart components as the metrics-only view.
+Their cursor line and small dot follow the current replay step. Click or drag a
+graph to seek (including across worlds on a training timeline); playback pauses,
+and the current robot member is retained where available. Arrow keys seek one
+step, Shift accelerates, and Home/End seek the timeline endpoints. Graph strokes
+and fills keep the played/left portion clear and dim the future/right portion.
+
+The graph-source selector offers exact reconstructed episode reward, cumulative
+return, exploration and collision curves, or a saved training run's loss, return,
+throughput and exploration curves. New training runs record `replay_id` in their
+metric metadata for automatic association; select the matching run manually for
+older recordings. Training metrics remain batch aggregates: parallel robot steps
+map to total training transitions, not serial member-by-member time. Dots
+interpolate between logged samples only; outside measured data the dot sits on
+the time axis rather than inventing a metric value. The metrics-only page retains
+all original graphs, including the non-time-based crash/exploration scatter.
+
+For React reuse, `MetricCharts.jsx` exports `MetricChart` and `MetricCharts`.
+Supply `series` rows keyed by `step`, metric definitions, and optionally
+`cursorStep`, `onSeek`, `domain`, `xLabel`, and `stepSize`. Without a cursor or
+seek callback the components remain ordinary metrics charts. `RunData.jsx`
+provides the shared live run store and `useRunSeries` hook; `replayTimeline.js`
+owns episode metrics and batch/transition coordinate conversion.
 
 **Interpolate steps** is enabled by default. Playback smoothly blends cell-centre
 movement and quarter-turns for the agent camera and inspection marker. Pausing
@@ -500,7 +531,16 @@ are unchanged.
 
 **Free-fly inspection:** focus the canvas, drag to look, use WASD to move,
 Q/E to descend/ascend, and Shift to move faster. Reset / overview restores the
-overview. The orange arrow shows the robot's location and heading.
+overview, including orthographic zoom. Choose **Perspective** or **Orthographic**
+in the inspection-only Projection selector; scroll over the canvas to zoom in
+orthographic mode. Both projections use dark, two-CSS-pixel wall-perimeter
+outlines, independent of zoom or distance. Outlines are depth-tested against the
+scene, omit triangle diagonals, and clip at the camera's near plane. They also
+appear in the full-resolution agent view, but are disabled for 64×64 agent
+emulation. Movement and drag-to-look work in both projections, and switching
+projection preserves camera position. The orange arrow shows the
+robot's location and heading. The reconstructed agent camera always remains
+perspective.
 **Reconstructed agent:** follows the recorded cell-centre pose and 60° camera FOV;
 choose pixelated 64×64 or full resolution. These are reconstructed views, not
 captured training pixels; the separate raster renderer is not a pixel-identity

@@ -239,6 +239,7 @@ def _run_cli() -> None:
                     "device": trainer.device,
                     "checkpoint_dir": str(checkpoint_dir.resolve()),
                     "save_every": args.save_every,
+                    **({"replay_id": recorder.directory.name} if recorder is not None else {}),
                 },
             )
             print(f"interpret run {logger.run_id} -> {logger.path}", flush=True)
