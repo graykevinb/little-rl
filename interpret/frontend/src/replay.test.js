@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { interpolatedPoseAt, poseAt, reconstructEpisode, rewardStrength } from "./replay.js";
+import { createTileRewardStats } from "./tileRewards.js";
 
 function episode(actions, initial = { x: 0, z: 0, heading: 1 }) {
   return { version: 1, width: 2, height: 1, wall_height: 2, eye_height: 0.5, fov_degrees: 60,
@@ -48,4 +49,45 @@ test("reward colors normalize around zero even for one-sided or zero ranges", ()
   assert.equal(rewardStrength(-1, -2, 0), -0.5);
   assert.equal(rewardStrength(2, 0, 4), 0.5);
   assert.equal(rewardStrength(0, 0, 0), 0);
+});
+
+test("tile rewards average arrivals, crashes and turns without counting them as extra visits", () => {
+  const poses = reconstructEpisode(episode([0, 0, 2, 3, 1, 0]));
+  const stats = createTileRewardStats(poses, 1);
+  stats.seek(6);
+  assert.deepEqual([...stats.samples], [1, 5]);
+  assert.deepEqual([...stats.visits], [2, 2]);
+  assert.deepEqual([...stats.crashes], [0, 1]);
+  assert.ok(Math.abs(stats.totals[1] - 0.945) < 1e-7);
+  assert.equal(stats.averages[1], stats.totals[1] / 5);
+  assert.equal(stats.totals[0], poses.rewards[5]);
+  assert.equal(stats.averages[0], poses.rewards[5]);
+});
+
+test("tile statistics rewind and seek without leaking future rewards or visits", () => {
+  const poses = reconstructEpisode(episode([0, 0, 2, 3, 1, 0]));
+  const stats = createTileRewardStats(poses, 1);
+  stats.seek(100);
+  stats.seek(1);
+  assert.deepEqual([...stats.samples], [0, 1]);
+  assert.deepEqual([...stats.visits], [1, 1]);
+  assert.deepEqual([...stats.crashes], [0, 0]);
+  assert.equal(stats.averages[1], poses.rewards[1]);
+  stats.seek(-100);
+  assert.deepEqual([...stats.totals], [0, 0]);
+  assert.deepEqual([...stats.averages], [0, 0]);
+  assert.deepEqual([...stats.samples], [0, 0]);
+  assert.deepEqual([...stats.crashes], [0, 0]);
+  assert.deepEqual([...stats.visits], [1, 0]);
+  stats.seek(5);
+  assert.deepEqual([...stats.samples], [1, 4]);
+  assert.deepEqual([...stats.visits], [2, 1]);
+  assert.deepEqual([...stats.crashes], [0, 1]);
+  assert.ok(Math.abs(stats.totals[1] - 0.946) < 1e-7);
+  const spawn = createTileRewardStats(reconstructEpisode(episode([])), 1);
+  spawn.seek(100);
+  assert.equal(spawn.step, 0);
+  assert.deepEqual([...spawn.samples], [0, 0]);
+  assert.deepEqual([...spawn.visits], [1, 0]);
+  assert.deepEqual([...spawn.averages], [0, 0]);
 });

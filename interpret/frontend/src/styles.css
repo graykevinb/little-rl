@@ -30,6 +30,7 @@
   --green: #7dce6a;
   --blue: #7eb6d6;
   --danger: #e07a5f;
+  --reward-zero: #a0a0a0;
 }
 
 * { box-sizing: border-box; }
@@ -244,6 +245,13 @@ nav :where(*) { padding: 0; }
 .gpu-status { position: absolute; top: 10px; left: 10px; pointer-events: none; background: #111c; border-radius: 4px; padding: 5px 8px; font-size: 12px; }
 .gpu-error { max-width: 650px; padding: 34px 22px 18px; line-height: 1.6; color: #f0c2b4; overflow: auto; max-height: 100%; }
 .gpu-error h3 { margin-top: 0; }
+.tile-legend { position: absolute; bottom: 8px; left: 8px; right: 8px; width: fit-content; max-width: calc(100% - 16px); padding: 4px 6px; border-radius: 4px; background: #111e; color: var(--muted); font-size: 11px; pointer-events: none; }
+.tile-tooltip { position: absolute; z-index: 2; width: 216px; max-width: calc(100% - 16px); padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font-size: 12px; line-height: 1.4; box-shadow: 0 3px 12px #0006; pointer-events: none; }
+.tile-tooltip :where(dl, dt, dd) { font: inherit; }
+.tile-tooltip strong { display: block; margin-bottom: 6px; }
+.tile-tooltip dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; margin: 0; }
+.tile-tooltip dt { color: var(--muted); }
+.tile-tooltip dd { margin: 0; font-variant-numeric: tabular-nums; text-align: right; }
 .replay-help, .scrub-label, .action-history p { font-size: 12px; color: var(--muted); line-height: 1.4; }
 .replay-help p { margin: 6px 0 0; }
 #replay-step { width: 100px; }
@@ -253,7 +261,7 @@ nav :where(*) { padding: 0; }
 .replay-scene { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; }
 .replay-scene > :not(.replay-viewport) { flex-shrink: 0; }
 .replay-insights { grid-column: 2; display: flex; flex-direction: column; gap: 12px; min-width: 0; min-height: 0; }
-.action-history { --reward-zero: #a0a0a0; height: 240px; display: flex; flex-direction: column; flex-shrink: 0; min-width: 0; min-height: 0; }
+.action-history { height: 240px; display: flex; flex-direction: column; flex-shrink: 0; min-width: 0; min-height: 0; }
 .action-history h3 { margin-bottom: 6px; }
 .action-history p { margin: 0 0 8px; }
 .reward-negative { color: var(--danger); }
