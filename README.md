@@ -483,9 +483,11 @@ it does not train a policy. Recording directories must be new, with names contai
 only letters, digits, dots, underscores or hyphens and starting with a letter or
 digit. Existing recordings are never overwritten or implicitly resumed.
 
-The **Maze replays** tab works independently of metric runs. Select a recording
-and episode/world, play or pause, change playback speed, scrub to an exact step,
-or click an action. Step zero is spawn; step N is the state after action N.
+The **Maze replays** tab works independently of metric runs. Open `/replays` to
+browse the catalog without selecting a recording first, or `/replays/<id>` to
+open one directly. Select an episode/world, play or pause, change playback speed,
+scrub to an exact step, or click an action. Step zero is spawn; step N is the
+state after action N.
 **Follow newest completed episodes** polls every four seconds while visible.
 
 The desktop workspace fits the viewport: renderer and playback controls on the

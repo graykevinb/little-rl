@@ -71,7 +71,8 @@ export default function ReplayView() {
 
   useEffect(() => {
     const controller = new AbortController();
-    const requested = pendingSeek.current?.recordingId === id && pendingSeek.current.index === episodeIndex ? pendingSeek.current : null;
+    const pending = pendingSeek.current;
+    const requested = pending && pending.recordingId === id && pending.index === episodeIndex ? pending : null;
     setSelected(null); setEpisodeError(""); setStep(requested?.step ?? 0); setPlaying(false);
     playhead.current = requested?.step ?? 0;
     if (!id || episodeIndex == null || metadata?.id !== id) { setEpisodeLoading(false); return () => controller.abort(); }
