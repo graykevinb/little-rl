@@ -1,8 +1,8 @@
-"""Static CPU-built surface-area BVH and a closest-hit-only Metal operation for tinygrad.
+"""Static CPU-built surface-area BVH with native Metal and CUDA closest-hit queries.
 
-The handwritten shader is wrapped in a custom PROGRAM UOp, not an implementation
-of traversal in portable UOps. Rays, shading and image conversion remain Tensor
-operations. No Metal ray tracing API or acceleration-structure resources are used.
+The shared handwritten traversal is wrapped in a custom PROGRAM UOp, not an
+implementation in portable UOps. Rays, shading and image conversion remain
+Tensor operations. No backend ray tracing APIs or acceleration structures are used.
 """
 
 import math
@@ -106,12 +106,48 @@ def build_bvh(mesh: TriangleMesh) -> PackedBVH:
     return PackedBVH(tuple(geometry), tuple(bounds), tuple(nodes), tuple(triangle_ids))
 
 
-_SOURCE = r"""
+_HEADERS = {
+    "METAL": r"""
 #include <metal_stdlib>
 using namespace metal;
+using BVHVec3 = float3;
+#define BVH_DEVICE device
+#define BVH_INLINE static inline
+#define BVH_KERNEL kernel
+#define BVH_BUFFER(index) [[buffer(index)]]
+#define BVH_RAY_ARGUMENT , uint ray_index [[thread_position_in_grid]]
+#define BVH_RAY_INDEX
+""",
+    "CUDA": r"""
+#define BVH_DEVICE
+#define BVH_INLINE static __device__ __forceinline__
+#define BVH_KERNEL extern "C" __global__
+#define BVH_BUFFER(index)
+#define BVH_RAY_ARGUMENT
+#define BVH_RAY_INDEX unsigned int ray_index=blockIdx.x*blockDim.x+threadIdx.x;
+#define fmin fminf
+#define fmax fmaxf
+#define fabs fabsf
 
-static inline float3 load3(device const float *p) { return float3(p[0], p[1], p[2]); }
-static inline bool box_hit(device const float *box, float3 origin, float3 direction, float3 inverse, float nearest) {
+// CUDA has no Metal-style float3 arithmetic. Keep these helpers private and
+// header-free so the standard NVRTC --minimal compiler path can compile them.
+struct BVHVec3 {
+    float x, y, z;
+    __device__ BVHVec3(float a, float b, float c) : x(a), y(b), z(c) {}
+    __device__ float operator[](int axis) const { return axis==0 ? x : (axis==1 ? y : z); }
+};
+BVH_INLINE BVHVec3 operator-(BVHVec3 a, BVHVec3 b) { return BVHVec3(a.x-b.x,a.y-b.y,a.z-b.z); }
+BVH_INLINE float dot(BVHVec3 a, BVHVec3 b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
+BVH_INLINE BVHVec3 cross(BVHVec3 a, BVHVec3 b) {
+    return BVHVec3(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x);
+}
+""",
+}
+
+
+_SOURCE = r"""
+BVH_INLINE BVHVec3 load3(BVH_DEVICE const float *p) { return BVHVec3(p[0], p[1], p[2]); }
+BVH_INLINE bool box_hit(BVH_DEVICE const float *box, BVHVec3 origin, BVHVec3 direction, BVHVec3 inverse, float nearest) {
     float low=0.0001f, high=nearest;
     for (int axis=0; axis<3; ++axis) {
         if (direction[axis]==0.0f) {
@@ -125,18 +161,18 @@ static inline bool box_hit(device const float *box, float3 origin, float3 direct
     return true;
 }
 
-kernel void bvh_closest_hit(device float *hits [[buffer(0)]], device int *hit_ids [[buffer(1)]],
- device const float *origin_data [[buffer(2)]], device const float *directions [[buffer(3)]],
- device const float *geometry [[buffer(4)]], device const float *bounds [[buffer(5)]],
- device const int *nodes [[buffer(6)]], device const int *triangle_ids [[buffer(7)]],
- device const int *scene_nodes [[buffer(8)]],
- uint ray_index [[thread_position_in_grid]]) {
+BVH_KERNEL void bvh_closest_hit(BVH_DEVICE float *hits BVH_BUFFER(0), BVH_DEVICE int *hit_ids BVH_BUFFER(1),
+ BVH_DEVICE const float *origin_data BVH_BUFFER(2), BVH_DEVICE const float *directions BVH_BUFFER(3),
+ BVH_DEVICE const float *geometry BVH_BUFFER(4), BVH_DEVICE const float *bounds BVH_BUFFER(5),
+ BVH_DEVICE const int *nodes BVH_BUFFER(6), BVH_DEVICE const int *triangle_ids BVH_BUFFER(7),
+ BVH_DEVICE const int *scene_nodes BVH_BUFFER(8) BVH_RAY_ARGUMENT) {
+    BVH_RAY_INDEX
     if (ray_index>=RAY_COUNT) return;
-    uint scene=ray_index/RAYS_PER_SCENE;
-    float3 origin=load3(origin_data+scene*3), direction=load3(directions+ray_index*3);
-    float3 inverse=float3(direction.x==0.0f ? 0.0f : 1.0f/direction.x,
-                          direction.y==0.0f ? 0.0f : 1.0f/direction.y,
-                          direction.z==0.0f ? 0.0f : 1.0f/direction.z);
+    unsigned int scene=ray_index/RAYS_PER_SCENE;
+    BVHVec3 origin=load3(origin_data+scene*3), direction=load3(directions+ray_index*3);
+    BVHVec3 inverse=BVHVec3(direction.x==0.0f ? 0.0f : 1.0f/direction.x,
+                            direction.y==0.0f ? 0.0f : 1.0f/direction.y,
+                            direction.z==0.0f ? 0.0f : 1.0f/direction.z);
     float nearest=1000000.0f, hit_u=0.0f, hit_v=0.0f;
     int hit_id=-1, node=scene_nodes[scene*2], node_end=scene_nodes[scene*2+1];
     while (node<node_end) {
@@ -145,16 +181,16 @@ kernel void bvh_closest_hit(device float *hits [[buffer(0)]], device int *hit_id
         if (count==0) { ++node; continue; }
         for (int offset=first; offset<first+count; ++offset) {
             int id=triangle_ids[offset];
-            device const float *triangle=geometry+id*10;
-            float3 e1=load3(triangle+3), e2=load3(triangle+6);
-            float3 p=cross(direction,e2);
+            BVH_DEVICE const float *triangle=geometry+id*10;
+            BVHVec3 e1=load3(triangle+3), e2=load3(triangle+6);
+            BVHVec3 p=cross(direction,e2);
             float determinant=dot(e1,p);
             if (fabs(determinant)<=triangle[9]) continue;
             float inverse_det=1.0f/determinant;
-            float3 s=origin-load3(triangle);
+            BVHVec3 s=origin-load3(triangle);
             float u=dot(s,p)*inverse_det;
             if (u < -0.000001f) continue;
-            float3 q=cross(s,e1);
+            BVHVec3 q=cross(s,e1);
             float v=dot(direction,q)*inverse_det;
             if (v < -0.000001f || u+v > 1.000001f) continue;
             float t=dot(e2,q)*inverse_det;
@@ -173,7 +209,7 @@ kernel void bvh_closest_hit(device float *hits [[buffer(0)]], device int *hit_id
 """
 
 
-class MetalBVH:
+class BVH:
     """Closest-hit queries: distance, triangle ID (-1 on miss), u, v.
 
     Each mesh has an independent tree. Batch IDs index triangles concatenated in
@@ -183,11 +219,12 @@ class MetalBVH:
 
     def __init__(self, mesh: TriangleMesh | Sequence[TriangleMesh], device: str):
         self.device = Device.canonicalize(device)
-        if self.device.split(":")[0] != "METAL":
-            raise ValueError("MetalBVH requires the METAL backend")
+        self.backend = self.device.split(":")[0]
+        if self.backend not in _HEADERS:
+            raise ValueError("BVH requires the METAL or CUDA backend")
         self.scenes = (mesh,) if isinstance(mesh, TriangleMesh) else tuple(mesh)
         if not self.scenes:
-            raise ValueError("MetalBVH requires at least one scene")
+            raise ValueError("BVH requires at least one scene")
         self.batch_size = len(self.scenes)
         geometry, bounds, nodes, triangle_ids, scene_nodes = [], [], [], [], []
         for scene in self.scenes:
@@ -211,7 +248,15 @@ class MetalBVH:
         if ray_count in self._programs:
             return self._programs[ray_count]
         renderer = Device[self.device].renderer
-        source = f"#define RAY_COUNT {ray_count}\n#define RAYS_PER_SCENE {ray_count//self.batch_size}\n" + _SOURCE
+        if self.backend == "CUDA":
+            from tinygrad.renderer.cstyle import CUDARenderer
+
+            # A selected PTX renderer cannot compile handwritten CUDA C++.
+            # CUDA/NVCC renderers already expose the standard source compiler.
+            if not isinstance(renderer, CUDARenderer):
+                renderer = CUDARenderer(renderer.target)
+        source = (f"#define RAY_COUNT {ray_count}\n#define RAYS_PER_SCENE {ray_count//self.batch_size}\n"
+                  + _HEADERS[self.backend] + _SOURCE)
         binary = renderer.compiler.compile_cached(source)
         info = ProgramInfo(name="bvh_closest_hit", global_size=((ray_count+63)//64,1,1), local_size=(64,1,1),
                            globals=tuple(range(9)), outs=(0,1), ins=tuple(range(2,9)), target=renderer.target)

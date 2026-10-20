@@ -5,7 +5,7 @@ from collections.abc import Sequence
 
 from tinygrad import Context, Device, Tensor, TinyJit, dtypes
 
-from sim.bvh import MetalBVH
+from sim.bvh import BVH
 from sim.scene import TriangleMesh, Vec3
 
 
@@ -37,10 +37,10 @@ def _camera_rows(eye: Vec3, target: Vec3, up: Vec3) -> tuple[Vec3, ...]:
 def _intersection_mode(device: str, mode: str) -> str:
     if mode not in ("auto", "tensor", "bvh"):
         raise ValueError("intersection must be auto, tensor, or bvh")
-    metal = device.split(":")[0] == "METAL"
-    mode = ("bvh" if metal else "tensor") if mode == "auto" else mode
-    if mode == "bvh" and not metal:
-        raise ValueError("BVH intersections require METAL; use tensor on other backends")
+    native_bvh = device.split(":")[0] in ("METAL", "CUDA")
+    mode = ("bvh" if native_bvh else "tensor") if mode == "auto" else mode
+    if mode == "bvh" and not native_bvh:
+        raise ValueError("BVH intersections require METAL or CUDA; use tensor on other backends")
     return mode
 
 
@@ -91,7 +91,7 @@ def _prepare_rays(parameters, destination):
 
 
 class RayTracer:
-    """JIT-replayed batch of independent scenes; Metal uses one BVH forest query.
+    """JIT-replayed batch of independent scenes; Metal/CUDA use one BVH forest query.
 
     Scenes/resolution/FOV are fixed at construction; cameras are dynamic GPU inputs.
     render() returns a realized (B, height, width, 3) uint8 device tensor. JIT replay
@@ -146,7 +146,7 @@ class RayTracer:
             self.checker_colors = Tensor([t.checker_color or t.color for t in triangles],
                                          device=self.device, dtype=self._shading_dtype).realize()
             self.checker_scale = Tensor([t.checker_scale for t in triangles], device=self.device, dtype=dtypes.float32).realize()
-        self.bvh = MetalBVH(self.scenes, self.device) if self.intersection == "bvh" else None
+        self.bvh = BVH(self.scenes, self.device) if self.intersection == "bvh" else None
 
         # Preserve the original host-computed scalar constants before FP32
         # staging; computing these from a rounded device scale changes rounding.
@@ -177,7 +177,7 @@ class RayTracer:
         if cameras.shape != (self.batch_size, 4, 3) or cameras.dtype != dtypes.float32 or cameras.device != self.device:
             raise ValueError(f"Cameras must be float32 ({self.batch_size}, 4, 3) on {self.device}")
         image = self._render(cameras)
-        if self.intersection == "bvh" and self._render.cnt == 2:
+        if self.device.split(":")[0] == "METAL" and self.intersection == "bvh" and self._render.cnt == 2:
             # Install only on this renderer's captured graphs, not the global backend.
             from sim.metal_replay import _enable_queued_replay
 

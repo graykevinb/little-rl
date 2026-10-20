@@ -12,15 +12,16 @@ from unittest.mock import patch
 
 from tinygrad import Context, Device, Tensor, TinyJit, dtypes
 
-from sim.bvh import MetalBVH
+from sim.bvh import BVH
 from sim.renderer import RayTracer
 from sim.scene import Triangle, TriangleMesh
 from train.rollout import grayscale
 
 
 def backends():
-    return [("CPU", "tensor")] + ([("METAL", "tensor"), ("METAL", "bvh")]
-                                   if Device.DEFAULT.split(":")[0] == "METAL" else [])
+    device = Device.DEFAULT
+    return [("CPU", "tensor")] + ([(device, "tensor"), (device, "bvh")]
+                                   if device.split(":")[0] in ("METAL", "CUDA") else [])
 
 
 def forbid_readback():
@@ -68,7 +69,7 @@ def eager_renderer(scenes, width, height, fov, device, precision, intersection):
                                          device=device, dtype=renderer._shading_dtype).realize()
         renderer.checker_scale = Tensor([triangle.checker_scale for triangle in triangles],
                                         device=device, dtype=dtypes.float32).realize()
-    renderer.bvh = MetalBVH(scenes, device) if intersection == "bvh" else None
+    renderer.bvh = BVH(scenes, device) if intersection == "bvh" else None
     scale = math.tan(math.radians(fov) / 2)
     x = ((Tensor.arange(width, dtype=dtypes.float32).to(device) + 0.5)
          * (2 * scale / height) - scale * width / height).reshape(1, width).expand(height, width)

@@ -38,7 +38,7 @@ def main() -> None:
     parser.add_argument("--wall-height", type=float, default=2.0, help="Maze wall height in metres (default: 2)")
     parser.add_argument("--batch-size", type=int, default=1, help="Positive independent environment batch size")
     parser.add_argument("--intersection", choices=("auto", "bvh", "tensor"), default="auto",
-                        help="Closest-hit implementation: auto uses BVH on Metal, Tensor elsewhere")
+                        help="Closest-hit implementation: auto uses BVH on Metal/CUDA, Tensor elsewhere")
     parser.add_argument("--precision", choices=("fp32", "mixed-fp16"), default="fp32",
                         help="Shading precision; mixed-fp16 keeps geometry/intersections FP32 (default: fp32)")
     parser.add_argument("--output", type=Path, default=Path("render.png"),

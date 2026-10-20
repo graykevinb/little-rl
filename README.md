@@ -1,6 +1,6 @@
 # rl-robot
 
-Triangle ray tracing with tinygrad **Tensor operations** and **TinyJit**, accelerated on Metal by a custom **BVH closest-hit query**. Default output is **128×128 RGB8**. Ray generation and shading remain Tensor code; only traversal and triangle intersection use handwritten Metal, wrapped as a custom PROGRAM UOp. No Metal ray tracing API is used. Other backends use the Tensor intersection path.
+Triangle ray tracing with tinygrad **Tensor operations** and **TinyJit**, accelerated on Metal and CUDA by a custom **BVH closest-hit query**. Default output is **128×128 RGB8**. Ray generation and shading remain Tensor code; traversal and triangle intersection use a shared handwritten kernel compiled for the selected backend and wrapped as a custom PROGRAM UOp. No hardware ray tracing API is used. Other backends use the Tensor intersection path.
 
 ## Run
 
@@ -12,6 +12,7 @@ uv run main.py --benchmark             # 1,000 timed frames after 10 warmup fram
 uv run main.py --benchmark --frames 10000
 uv run main.py --maze 16 12 --seed 42 --batch-size 8 --benchmark
 uv run main.py --width 256 --height 128 --device METAL
+uv run main.py --device CUDA --intersection bvh --maze 8 8 --batch-size 8 --width 64 --height 64 --output cuda-mazes.png
 uv run main.py --device CPU
 uv run main.py --intersection bvh --benchmark
 BEAM=2 JITBEAM=2 uv run main.py --intersection bvh --benchmark
@@ -96,7 +97,7 @@ On the Metal BVH path, `sim/metal_replay.py` queues the existing captured graph 
 
 Retained command buffers are capped at 1,024; hitting the cap synchronizes and releases the batch. Profiling and graphs with symbolic launch parameters retain standard tinygrad replay. This is a renderer-local integration with pinned tinygrad internals, not a global backend patch. It does not change the BVH shader or Tensor ray generation/shading.
 
-`RayTracer(..., intersection="auto")` selects `"bvh"` on Metal and `"tensor"` elsewhere. Select `"tensor"` explicitly to use the brute-force reference implementation. `"bvh"` requires Metal. The CLI exposes the same choice via `--intersection`.
+`RayTracer(..., intersection="auto")` selects `"bvh"` on Metal/CUDA and `"tensor"` elsewhere. Select `"tensor"` explicitly to use the brute-force reference implementation. `"bvh"` requires Metal or CUDA. The CLI exposes the same choice via `--intersection`.
 
 **Output lifetime:** TinyJit reuses output storage on replay. Consume each frame before the next render, or use `image.clone().realize()` to keep an independent frame. A renderer instance is not reentrant.
 
@@ -126,7 +127,7 @@ images = renderer.render(cameras)  # RGB8 Tensor: (2, 128, 128, 3)
 
 `camera(eyes=None, targets=None, ups=None)` uploads float32 `(B, 4, 3)` frames; each supplied sequence must have exactly `B` vectors. Defaults use eye `(3.2, 2.2, 4.0)`, target `(0.0, 0.6, 0.0)`, and up `(0.0, 1.0, 0.0)` for every member. Updating or replacing the camera tensor does not rebuild geometry. Resolution and FOV are shared across members. Output lifetime and queued-replay synchronization rules above apply to the whole batch. Batch size one retains the leading batch axis; there is no separate unbatched renderer or camera API.
 
-Metal computes all rays and shading with Tensor operations and traces a packed forest in **one intersection dispatch**, not one render call per scene. Scene-specific node ranges and triangle-prefix offsets isolate intersections and material/normal lookup. CPU/`intersection="tensor"` builds scene-local, 1,024-ray tiles into a single captured graph; Python scene loops run during setup/capture, not JIT replay.
+Metal and CUDA compute all rays and shading with Tensor operations and trace a packed forest in **one intersection dispatch**, not one render call per scene. Scene-specific node ranges and triangle-prefix offsets isolate intersections and material/normal lookup. CPU/`intersection="tensor"` builds scene-local, 1,024-ray tiles into a single captured graph; Python scene loops run during setup/capture, not JIT replay.
 
 ```sh
 uv run main.py --batch-size 8 --benchmark
@@ -574,6 +575,19 @@ emulation. Movement and drag-to-look work in both projections, and switching
 projection preserves camera position. The orange arrow shows the
 robot's location and heading. The reconstructed agent camera always remains
 perspective.
+
+**Tile rewards:** inspection colors each floor cell by its average reward through
+the current replay step. Positive averages blend toward green, negative averages
+toward red, and zero/no-action cells are gray; each side is normalized to the
+current largest positive or most negative cell average. Hover a visible tile in
+either projection for its average, cumulative reward, crashes, visits and reward
+sample count. Rewards belong to the cell occupied **after** each action, including
+turns and blocked moves. Visits count spawn and subsequent entries into a cell,
+not turns or crashes while staying there. Spawn itself is not a reward sample;
+cells with no samples show an undefined average (`—`) and zero cumulative reward.
+Scrubbing reverses/reapplies the statistics without including future actions;
+switching episodes resets them. Agent-camera views retain the checkerboard floor.
+
 **Reconstructed agent:** follows the recorded cell-centre pose and 60° camera FOV;
 choose pixelated 64×64 or full resolution. These are reconstructed views, not
 captured training pixels; the separate raster renderer is not a pixel-identity
@@ -669,13 +683,19 @@ Normal interpolation returns to FP32 before squaring, summing, and normalization
 ## Rendering / performance
 
 - One normalized primary ray per pixel, two-sided Möller–Trumbore triangle intersections, nearest-hit selection, and a sky gradient. Ray interval is `(1e-4, 1e6)` world units.
-- `sim/bvh.py` builds a static surface-area BVH on the CPU: splits sweep distinct AABB-center boundaries to minimize child area × triangle count, with at most two triangles per leaf and balanced fallback for coincident centers. Nodes retain depth-first layout and escape indices for stackless traversal. One Metal thread traces one ray, pruning AABBs against the closest distance. Original triangle IDs are retained for Tensor material/normal lookup; exactly equal computed distances prefer the lowest original ID.
-- The closest-hit operation returns float32 distance/u/v and int32 triangle ID (`-1` on miss). It is exposed through `Tensor.custom_kernel()` and a custom PROGRAM UOp; traversal is handwritten Metal, not a portable algorithm expressed in UOps. All resources are ordinary tinygrad buffers. Ray generation, barycentric normal interpolation, material lookup, checker evaluation, shading, and RGB8 conversion remain standard Tensor operations.
+- `sim/bvh.py` builds a static surface-area BVH on the CPU: splits sweep distinct AABB-center boundaries to minimize child area × triangle count, with at most two triangles per leaf and balanced fallback for coincident centers. Nodes retain depth-first layout and escape indices for stackless traversal. One GPU thread traces one ray, pruning AABBs against the closest distance. Original triangle IDs are retained for Tensor material/normal lookup; exactly equal computed distances prefer the lowest original ID.
+- The closest-hit operation returns float32 distance/u/v and int32 triangle ID (`-1` on miss). Backend-neutral `BVH` exposes it through `Tensor.custom_kernel()` and a custom PROGRAM UOp. Metal and CUDA share the traversal body, with backend-specific entry points and CUDA FP32 vector helpers; traversal is not a portable algorithm expressed in Tensor UOps. All resources are ordinary tinygrad buffers. Ray generation, barycentric normal interpolation, material lookup, checker evaluation, shading, and RGB8 conversion remain standard Tensor operations.
 - Geometry, BVH buffers, and pixel rays are precomputed once. Ray origins are copied into a dedicated GPU buffer (12 bytes per scene) before the hit query: leaving them as camera-buffer views produced stale-origin results during JIT replay in this tinygrad version. No per-frame CPU readback or scene upload is needed.
 - The Tensor reference path broadcasts intersections in tiles of at most 1,024 rays, followed by nearest-distance/index reductions. Its work remains linear in scene triangle count per pixel. The BVH path traces the full ray buffer without allocating ray × triangle candidate tensors.
 - Ambient plus directional diffuse lighting. Spheres interpolate vertex normals; boxes/quads use flat face normals. RGB is linearly quantized, without gamma correction.
 - No secondary rays, shadows, reflections, antialiasing, or external mesh import. Independent-scene batching is supported; camera input and device-resident output remain separate from CLI/image I/O.
-- `tinygrad==0.14.0` is pinned for reproducibility. The custom PROGRAM and queued graph replay integrations use internal, version-sensitive compiler, UOp, and Metal interfaces. The hit query is not differentiable. BVH geometry is static; changing geometry requires constructing a new renderer.
+- `tinygrad==0.14.0` is pinned for reproducibility. The custom PROGRAM and queued graph replay integrations use internal, version-sensitive compiler, UOp, and backend interfaces. CUDA uses tinygrad's normal CUDA launch/JIT replay; the queued Metal integration is Metal-only. The hit query is not differentiable. BVH geometry is static; changing geometry requires constructing a new renderer.
+
+Both accelerated backends retain the same one-time CPU SAH tree construction;
+the per-ray traversal runs on the GPU. Tinygrad kernel lowering, compilation and
+BEAM search also use CPU workers during cold startup. Startup CPU work is not
+steady-state rendering utilization. The benchmark tables below are historical
+**Metal** measurements, not CUDA performance claims.
 
 ### Observed benchmark
 

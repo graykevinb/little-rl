@@ -82,7 +82,7 @@ class RayTracerTests(unittest.TestCase):
         self.assertEqual(sky.data().tobytes(), bytes((74, 102, 150)))
         self.assertEqual(renderer.render(toward).data().tobytes(), bytes((96, 0, 0)))
 
-    @unittest.skipUnless(Device.DEFAULT.split(":")[0] == "METAL", "Requires Metal")
+    @unittest.skipUnless(Device.DEFAULT.split(":")[0] in ("METAL", "CUDA"), "Requires Metal or CUDA")
     def test_queued_replay_reads_updated_camera_buffer(self):
         renderer = RayTracer(1, 1, scenes=(TriangleMesh((self.triangle(1.0, (1.0, 0.0, 0.0)),)),))
         toward = renderer.camera(((0.0, 1.0, 3.0),), ((0.0, 1.0, 0.0),))
@@ -112,7 +112,7 @@ class RayTracerTests(unittest.TestCase):
         self.assertEqual(len(actual), len(expected))
         self.assertLessEqual(max(abs(a-b) for a, b in zip(actual, expected)), 1)
 
-    @unittest.skipUnless(Device.DEFAULT.split(":")[0] == "METAL", "Requires Metal")
+    @unittest.skipUnless(Device.DEFAULT.split(":")[0] in ("METAL", "CUDA"), "Requires Metal or CUDA")
     def test_bvh_and_tensor_frames_match_after_jit_capture(self):
         scene = lower_scene({
             "materials": {"red": {"color": [0.9, 0.2, 0.1]},
@@ -122,17 +122,36 @@ class RayTracerTests(unittest.TestCase):
                       {"type": "quad", "vertices": [[-10, 0, -10], [-10, 0, 10], [10, 0, 10], [10, 0, -10]],
                        "material": "ground"}],
         })
-        renderers = [RayTracer(35, 31, scenes=(scene,), intersection=mode) for mode in ("bvh", "tensor")]
-        for eye, target in (((3.2, 2.2, 4), (0, 0.6, 0)), ((-2, 1.5, 3), (0, 0.6, 0)), ((0, 1, 3), (0, 1, 4))):
-            frames = []
-            for renderer in renderers:
-                camera = renderer.camera((eye,), (target,))
-                first = renderer.render(camera).data().tobytes()
-                for _ in range(3):
-                    replay = renderer.render(camera).data().tobytes()
-                    self.assertLessEqual(max(abs(a-b) for a, b in zip(first, replay)), 1)
-                frames.append(replay)
-            self.assertLessEqual(max(abs(a-b) for a, b in zip(*frames)), 1)
+        # Independent ragged trees include an empty middle scene and a smaller
+        # final scene; flattened/global triangle IDs must shade the right world.
+        scenes = (scene, TriangleMesh(()), TriangleMesh((self.triangle(0.5, (0.2, 0.8, 0.3)),)))
+        views = (((3.2, 2.2, 4), (0, 0.6, 0)), ((-2, 1.5, 3), (0, 0.6, 0)),
+                 ((0, 1, 3), (0, 1, 4)), ((0, 1, 3), (0, 1, 0)))
+        for precision in ("fp32", "mixed-fp16"):
+            with self.subTest(precision=precision):
+                renderers = [RayTracer(35, 31, scenes=scenes, intersection=mode, precision=precision)
+                             for mode in ("bvh", "tensor")]
+                retained = []
+                cameras = [None, None]
+                for view_index, (eye, target) in enumerate(views):
+                    frames = []
+                    for index, renderer in enumerate(renderers):
+                        next_camera = renderer.camera((eye,)*len(scenes), (target,)*len(scenes))
+                        if view_index < 2:
+                            cameras[index] = next_camera
+                        else:
+                            cameras[index].assign(next_camera).realize()
+                        camera = cameras[index]
+                        first = renderer.render(camera).data().tobytes()
+                        for _ in range(3):
+                            replay = renderer.render(camera).data().tobytes()
+                            self.assertLessEqual(max(abs(a-b) for a, b in zip(first, replay)), 1)
+                        saved = renderer.render(camera).clone().realize()
+                        retained.append((saved, saved.data().tobytes()))
+                        frames.append(replay)
+                    self.assertLessEqual(max(abs(a-b) for a, b in zip(*frames)), 1)
+                    for saved, expected in retained:
+                        self.assertEqual(saved.data().tobytes(), expected)
 
 
 if __name__ == "__main__":

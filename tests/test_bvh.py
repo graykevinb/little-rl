@@ -2,9 +2,9 @@ import math
 import random
 import unittest
 
-from tinygrad import Device, Tensor, dtypes
+from tinygrad import Device, Tensor, TinyJit, dtypes
 
-from sim.bvh import MetalBVH
+from sim.bvh import BVH
 from sim.scene import Triangle, TriangleMesh
 
 
@@ -35,19 +35,19 @@ def scalar_hit(triangles, origin, direction):
     return result
 
 
-@unittest.skipUnless(Device.DEFAULT.split(":")[0] == "METAL", "Requires Metal")
-class MetalBVHTests(unittest.TestCase):
+@unittest.skipUnless(Device.DEFAULT.split(":")[0] in ("METAL", "CUDA"), "Requires Metal or CUDA")
+class BVHTests(unittest.TestCase):
     def query(self, triangles, origin, directions):
-        bvh = MetalBVH(TriangleMesh(tuple(triangles)), "METAL")
-        outputs = bvh.intersect(Tensor(origin, device="METAL", dtype=dtypes.float32).realize(),
-                                Tensor(directions, device="METAL", dtype=dtypes.float32).realize())
+        bvh = BVH(TriangleMesh(tuple(triangles)), Device.DEFAULT)
+        outputs = bvh.intersect(Tensor(origin, device=Device.DEFAULT, dtype=dtypes.float32).realize(),
+                                Tensor(directions, device=Device.DEFAULT, dtype=dtypes.float32).realize())
         Tensor.realize(*outputs)
         return list(zip(*(t.tolist() for t in outputs)))
 
     def query_batch(self, scenes, origins, directions):
-        bvh = MetalBVH(tuple(TriangleMesh(tuple(triangles)) for triangles in scenes), "METAL")
-        outputs = bvh.intersect_batch(Tensor(origins, device="METAL", dtype=dtypes.float32).realize(),
-                                     Tensor(directions, device="METAL", dtype=dtypes.float32).realize())
+        bvh = BVH(tuple(TriangleMesh(tuple(triangles)) for triangles in scenes), Device.DEFAULT)
+        outputs = bvh.intersect_batch(Tensor(origins, device=Device.DEFAULT, dtype=dtypes.float32).realize(),
+                                     Tensor(directions, device=Device.DEFAULT, dtype=dtypes.float32).realize())
         Tensor.realize(*outputs)
         return list(zip(*(t.tolist() for t in outputs)))
 
@@ -150,6 +150,55 @@ class MetalBVHTests(unittest.TestCase):
         self.assertEqual(hits, [(3.0, 0, 0.25, 0.5), (1e6, -1, 0.0, 0.0),
                                 (7.0, 1, 0.25, 0.5), (1e6, -1, 0.0, 0.0),
                                 (1e6, -1, 0.0, 0.0), (1e6, -1, 0.0, 0.0)])
+
+    def test_jit_rebinds_and_updates_ray_buffers_without_overwriting_saved_hits(self):
+        center = Triangle((-1, -1, 0), (1, -1, 0), (0, 1, 0), (1, 0, 0))
+        right = Triangle((3, -1, 1), (5, -1, 1), (4, 1, 1), (0, 1, 0))
+        ragged = tuple(Triangle((x-1, -1, 2), (x+1, -1, 2), (x, 1, 2), (0, 0, 1))
+                       for x in (0, 4, 8, 12, 16, 20, 24))
+        for scenes in (((center, right),), ((center, right), (), ragged)):
+            with self.subTest(scene_sizes=tuple(map(len, scenes))):
+                bvh = BVH(tuple(TriangleMesh(scene) for scene in scenes), Device.DEFAULT)
+
+                @TinyJit
+                def query(origins, directions):
+                    outputs = (bvh.intersect(origins, directions) if len(scenes) == 1
+                               else bvh.intersect_batch(origins, directions))
+                    Tensor.realize(*outputs)
+                    return outputs
+
+                retained = []
+                for generation in range(7):
+                    # Replacement allocations cross capture/replay; the final
+                    # calls update the very same input buffers in place.
+                    origin = (4.0 if generation % 2 else 0.0, 0.0, 3.0 + generation)
+                    rays = [(0.0, 0.0, -1.0), (0.0, 0.0, 1.0)] if generation % 3 else [
+                        (0.0, 0.0, 1.0), (0.0, 0.0, -1.0)]
+                    origin_values = origin if len(scenes) == 1 else [origin]*len(scenes)
+                    ray_values = rays if len(scenes) == 1 else [rays]*len(scenes)
+                    next_origins = Tensor(origin_values, device=Device.DEFAULT, dtype=dtypes.float32).realize()
+                    next_directions = Tensor(ray_values, device=Device.DEFAULT, dtype=dtypes.float32).realize()
+                    if generation < 5:
+                        origins, directions = next_origins, next_directions
+                    else:
+                        origins.assign(next_origins).realize()
+                        directions.assign(next_directions).realize()
+                    outputs = tuple(t.clone().realize() for t in query(origins, directions))
+                    expected, offset = [], 0
+                    for triangles in scenes:
+                        for direction in rays:
+                            distance, index, u, v = scalar_hit(triangles, origin, direction)
+                            expected.append((distance, index + offset if index >= 0 else -1, u, v))
+                        offset += len(triangles)
+                    retained.append((outputs, expected))
+                    for saved, reference in retained:
+                        for tensor, dtype in zip(saved, (dtypes.float32, dtypes.int32, dtypes.float32, dtypes.float32)):
+                            self.assertEqual(tensor.shape, (2*len(scenes),))
+                            self.assertEqual(tensor.dtype, dtype)
+                        for hit, expected_hit in zip(zip(*(t.tolist() for t in saved)), reference, strict=True):
+                            self.assertEqual(hit[1], expected_hit[1])
+                            for component in (0, 2, 3):
+                                self.assertAlmostEqual(hit[component], expected_hit[component], delta=2e-5)
 
 
 if __name__ == "__main__":
