@@ -440,6 +440,12 @@ uv run python -m interpret.server          # http://127.0.0.1:8765
 uv run python -m train.main --no-interpret # train without a run file
 ```
 
+The frontend vendors `mini.css` through npm and the lockfile. Vite bundles
+`mini-dark.min.css` locally before `src/styles.css`; no CSS CDN is required.
+mini.css supplies base typography and controls, with the custom green palette
+and application-specific replay/chart layout in `styles.css`. Checkboxes keep
+native checkmarks so they do not require a symbol font.
+
 The server reads every CSV in that folder. Click a previous run to plot it. A
 running training process also posts points when the server is up, so the open
 chart follows the live run. `--interpret-url` changes that target.

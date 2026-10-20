@@ -134,10 +134,10 @@ export default function ReplayView() {
   };
 
   return <section className="replay-page">
-    <header className="top">
+    <div className="top">
       <div><h2>Maze reconstruction</h2><p className="muted">Recorded walls + discrete actions, reconstructed in WebGPU. Not the original rendered pixels.</p></div>
       <button type="button" onClick={() => setRefresh((value) => value + 1)} disabled={loading}>Refresh recordings</button>
-    </header>
+    </div>
     <details className="replay-recordings" open={!id}>
       <summary>Recording: {id || "choose a recording"}{episodeIndex != null && ` · Episode ${episodeIndex}`}</summary>
     <div className="replay-catalog">

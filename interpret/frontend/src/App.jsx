@@ -70,12 +70,12 @@ function RunView() {
   const latest = run.series.at(-1);
   return (
     <>
-      <header className="top">
+      <div className="top">
         <div>
           <h2>{run.name}</h2>
           <div className="status">{(listed?.status || run.status)} · {run.series.length} points</div>
         </div>
-      </header>
+      </div>
       <section className="stats">
         {METRICS.map((metric) => (
           <article key={metric.field} className="stat">
