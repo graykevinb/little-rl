@@ -275,6 +275,26 @@ still stops the schedule. These are model-only checkpoints, not exact optimizer-
 Compare returns, explored cells and collisions; training loss alone does not prove
 convergence or generalization. The duration is step-budgeted, not capped at 10 hours.
 
+For an unattended Mac run, start it **on the Mac** in `tmux` rather than keeping
+an SSH command open. Prepare a fresh state directory first; `--metrics-dir` can
+keep both curves in an existing dashboard directory without replacing old runs:
+
+```sh
+uv run python -m train.experiments --state training-runs/overnight-NEW prepare \
+  --metrics-dir training-runs/overnight-lr-comparison/metrics
+tmux new-session -d -s rl-overnight \
+  'caffeinate -i env JIT=2 JITBEAM=2 uv run python -m train.experiments --state training-runs/overnight-NEW run'
+tmux attach -t rl-overnight
+```
+
+Detach with **Ctrl-B, then D**; the SSH client computer can then shut down.
+`caffeinate -i` prevents idle sleep while the schedule runs, not power loss or
+reboot. Reconnect to inspect the session, the per-trial `train.log`, or
+`uv run python -m train.experiments --state training-runs/overnight-NEW status`.
+To stop gracefully, use Ctrl-C in the attached session, not `tmux kill-session`.
+The training CLI uses `train.locking.training_lock`; the launcher has no
+dependency on the removed autoresearch tooling.
+
 To run only never-started pending trials after a failed/interrupted schedule:
 
 ```sh

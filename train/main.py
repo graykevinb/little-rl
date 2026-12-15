@@ -129,7 +129,7 @@ class LoggedMetrics:
 def main() -> None:
     # Manual CLI runs cooperate with the same machine-wide research lock.
     # The benchmark calls HeadlessTrainer directly while owning this lock.
-    from autoresearch.benchmark import training_lock
+    from train.locking import training_lock
 
     with training_lock():
         _run_cli()
